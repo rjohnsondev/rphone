@@ -1,0 +1,1146 @@
+//! Terminal UI: application state, key handling and rendering.
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{
+    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
+use futures::StreamExt;
+use ratatui::DefaultTerminal;
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+
+use crate::config::Config;
+use crate::history::History;
+use crate::logfile::LogFiles;
+use crate::sip::{AppEvent, CallView, Command, RegState, SipMessage};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Accounts,
+    Dialpad,
+    Recent,
+    Sip,
+    Events,
+}
+
+impl Focus {
+    fn next(self) -> Self {
+        match self {
+            Self::Accounts => Self::Dialpad,
+            Self::Dialpad => Self::Recent,
+            Self::Recent => Self::Sip,
+            Self::Sip => Self::Events,
+            Self::Events => Self::Accounts,
+        }
+    }
+    fn prev(self) -> Self {
+        match self {
+            Self::Accounts => Self::Events,
+            Self::Events => Self::Sip,
+            Self::Dialpad => Self::Accounts,
+            Self::Recent => Self::Dialpad,
+            Self::Sip => Self::Recent,
+        }
+    }
+}
+
+struct AccountRow {
+    name: String,
+    detail: String,
+}
+
+struct LogLine {
+    time: String,
+    error: bool,
+    text: String,
+}
+
+pub struct App {
+    accounts: Vec<AccountRow>,
+    account_cursor: usize,
+    active: Option<usize>,
+    reg: RegState,
+    reg_text: String,
+    call: CallView,
+    number: String,
+    dtmf: String,
+    muted: bool,
+    focus: Focus,
+    flash: Option<(char, Instant)>,
+    log: VecDeque<LogLine>,
+
+    // SIP message trace, pre-rendered into lines for cheap scrolling.
+    sip_capacity: usize,
+    sip_msg_lines: VecDeque<usize>,
+    sip_lines: VecDeque<Line<'static>>,
+    sip_count: u64,
+    /// Lines scrolled up from the bottom; 0 follows new messages.
+    sip_offset: usize,
+    sip_hscroll: u16,
+    sip_page: usize,
+    sip_area: Rect,
+    /// Wrapped lines scrolled up from the bottom of the events panel; 0 follows.
+    log_offset: usize,
+    log_page: usize,
+    log_total: usize,
+    log_area: Rect,
+    logs: LogFiles,
+    history: History,
+    recent_cursor: usize,
+    /// Mouse targets recorded during the last draw.
+    hits: Vec<(Rect, Click)>,
+
+    quit: bool,
+    /// Ctrl-C: exit immediately, skipping hang-up and deregistration.
+    abort: bool,
+    shutdown_complete: bool,
+}
+
+const KEYPAD: [[(char, &str); 3]; 4] = [
+    [('1', ""), ('2', "ABC"), ('3', "DEF")],
+    [('4', "GHI"), ('5', "JKL"), ('6', "MNO")],
+    [('7', "PQRS"), ('8', "TUV"), ('9', "WXYZ")],
+    [('*', ""), ('0', "+"), ('#', "")],
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Click {
+    Focus(Focus),
+    Account(usize),
+    Recent(usize),
+    Key(char),
+    Button(Button),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Button {
+    CallAnswer,
+    Hangup,
+    Mute,
+    Clear,
+    Redial,
+}
+
+impl App {
+    pub fn new(config: &Config, initial: usize, history: History) -> Self {
+        let (logs, log_errors) = if config.general.log_files {
+            LogFiles::open()
+        } else {
+            (LogFiles::disabled(), Vec::new())
+        };
+        let mut app = Self::build(config, initial, history, logs);
+        for e in log_errors {
+            app.push_log(true, e);
+        }
+        app
+    }
+
+    fn build(config: &Config, initial: usize, history: History, logs: LogFiles) -> Self {
+        let accounts = config
+            .accounts
+            .iter()
+            .map(|a| AccountRow {
+                name: a.name.clone(),
+                detail: format!(
+                    "{} {}",
+                    a.transport().map(|t| t.as_str()).unwrap_or("?"),
+                    crate::config::split_scheme(&a.id).1
+                ),
+            })
+            .collect();
+        Self {
+            accounts,
+            account_cursor: initial,
+            active: None,
+            reg: RegState::Unregistered,
+            reg_text: "not registered".into(),
+            call: CallView::Idle,
+            number: String::new(),
+            dtmf: String::new(),
+            muted: false,
+            focus: Focus::Dialpad,
+            flash: None,
+            log: VecDeque::new(),
+            sip_capacity: config.general.sip_trace_capacity.max(1),
+            sip_msg_lines: VecDeque::new(),
+            sip_lines: VecDeque::new(),
+            sip_count: 0,
+            sip_offset: 0,
+            sip_hscroll: 0,
+            sip_page: 10,
+            sip_area: Rect::default(),
+            log_offset: 0,
+            log_page: 5,
+            log_total: 0,
+            log_area: Rect::default(),
+            logs,
+            history,
+            recent_cursor: 0,
+            hits: Vec::new(),
+            quit: false,
+            abort: false,
+            shutdown_complete: false,
+        }
+    }
+
+    fn registered(&self) -> bool {
+        self.reg == RegState::Registered
+    }
+
+    fn push_log(&mut self, error: bool, text: String) {
+        let time = chrono::Local::now().format("%H:%M:%S").to_string();
+        // Multi-line errors (anyhow chains) are flattened to keep one row each.
+        let text = text.replace('\n', " ");
+        self.logs.event(error, &text);
+        self.log.push_back(LogLine { time, error, text });
+        while self.log.len() > 5000 {
+            self.log.pop_front();
+        }
+    }
+
+    pub fn apply(&mut self, ev: AppEvent) {
+        match ev {
+            AppEvent::AccountActive(idx) => {
+                self.active = Some(idx);
+                self.account_cursor = idx;
+                let name = self.accounts.get(idx).map(|a| a.name.clone()).unwrap_or_default();
+                self.push_log(false, format!("account {name} selected"));
+            }
+            AppEvent::Registration(state, text) => {
+                if state != self.reg || text != self.reg_text {
+                    self.push_log(state == RegState::Failed, format!("registration: {text}"));
+                }
+                self.reg = state;
+                self.reg_text = text;
+            }
+            AppEvent::Call(view) => {
+                match (&self.call, &view) {
+                    (CallView::Idle, CallView::Incoming { .. }) => self.focus = Focus::Dialpad,
+                    (_, CallView::Active { .. }) if !matches!(self.call, CallView::Active { .. }) => {
+                        self.dtmf.clear();
+                    }
+                    (_, CallView::Idle) if !matches!(self.call, CallView::Idle) => {
+                        self.number.clear();
+                    }
+                    _ => {}
+                }
+                self.call = view;
+            }
+            AppEvent::Muted(m) => self.muted = m,
+            AppEvent::Sip(msg) => self.push_sip(msg),
+            AppEvent::Log(text) => self.push_log(false, text),
+            AppEvent::Error(text) => self.push_log(true, text),
+            AppEvent::ShutdownComplete => self.shutdown_complete = true,
+        }
+    }
+
+    fn push_sip(&mut self, msg: SipMessage) {
+        self.logs.sip(&msg);
+        self.sip_count += 1;
+        let time = chrono::DateTime::from_timestamp_millis(msg.timestamp_millis as i64)
+            .map(|t| t.with_timezone(&chrono::Local).format("%H:%M:%S%.3f").to_string())
+            .unwrap_or_default();
+        let (arrow, color, from, to) = if msg.outbound {
+            ("──▶ TX", Color::Cyan, &msg.local, &msg.remote)
+        } else {
+            ("◀── RX", Color::Yellow, &msg.remote, &msg.local)
+        };
+        let mut lines: Vec<Line<'static>> = vec![Line::from(vec![
+            Span::styled(format!("#{} ", self.sip_count), Style::new().fg(Color::DarkGray)),
+            Span::styled(format!("{time} "), Style::new().fg(Color::Gray)),
+            Span::styled(format!("{arrow} {} ", msg.transport), Style::new().fg(color).bold()),
+            Span::styled(format!("{from} → {to}"), Style::new().fg(Color::Gray)),
+        ])];
+        let mut in_body = false;
+        for (i, raw) in msg.text.lines().enumerate() {
+            let style = if i == 0 {
+                Style::new().fg(color).bold()
+            } else if raw.is_empty() {
+                in_body = true;
+                Style::new()
+            } else if in_body {
+                Style::new().fg(Color::Green)
+            } else {
+                Style::new()
+            };
+            if !in_body && i > 0 {
+                if let Some((name, value)) = raw.split_once(':') {
+                    lines.push(Line::from(vec![
+                        Span::styled(name.to_string(), Style::new().fg(Color::LightBlue)),
+                        Span::raw(format!(":{value}")),
+                    ]));
+                    continue;
+                }
+            }
+            lines.push(Line::styled(raw.to_string(), style));
+        }
+        lines.push(Line::raw(""));
+
+        let added = lines.len();
+        self.sip_msg_lines.push_back(added);
+        self.sip_lines.extend(lines);
+        if self.sip_offset > 0 {
+            self.sip_offset += added; // keep the view still while reading scrollback
+        }
+        while self.sip_msg_lines.len() > self.sip_capacity {
+            let n = self.sip_msg_lines.pop_front().unwrap_or(0);
+            self.sip_lines.drain(..n.min(self.sip_lines.len()));
+        }
+        self.clamp_sip_offset();
+    }
+
+    fn clamp_sip_offset(&mut self) {
+        let max = self.sip_lines.len().saturating_sub(self.sip_page);
+        self.sip_offset = self.sip_offset.min(max);
+    }
+
+    // ----- input ----------------------------------------------------------
+
+    fn mouse(&mut self, ev: MouseEvent, tx: &UnboundedSender<Command>) {
+        let pos = Position::new(ev.column, ev.row);
+        match ev.kind {
+            MouseEventKind::ScrollUp if self.sip_area.contains(pos) => {
+                self.sip_offset += 3;
+                self.clamp_sip_offset();
+            }
+            MouseEventKind::ScrollDown if self.sip_area.contains(pos) => {
+                self.sip_offset = self.sip_offset.saturating_sub(3);
+            }
+            MouseEventKind::ScrollUp if self.log_area.contains(pos) => self.log_offset += 3,
+            MouseEventKind::ScrollDown if self.log_area.contains(pos) => {
+                self.log_offset = self.log_offset.saturating_sub(3);
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                // Later entries are drawn on top, so search from the end.
+                let Some(click) = self.hits.iter().rev().find(|(r, _)| r.contains(pos)).map(|(_, c)| *c) else {
+                    return;
+                };
+                match click {
+                    Click::Focus(focus) => self.focus = focus,
+                    Click::Account(i) => {
+                        self.focus = Focus::Accounts;
+                        self.account_cursor = i;
+                    }
+                    Click::Recent(i) => self.load_recent(i),
+                    Click::Key(c) => {
+                        self.focus = Focus::Dialpad;
+                        self.key_dialpad(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), tx);
+                    }
+                    Click::Button(b) => self.press(b, tx),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Label, shortcut and enabled state of a control button in the current state.
+    fn button(&self, b: Button) -> (&'static str, &'static str, bool) {
+        let idle = matches!(self.call, CallView::Idle);
+        match b {
+            Button::CallAnswer => match self.call {
+                CallView::Incoming { .. } => ("Answer", "F3", true),
+                _ => ("Call", "F3", idle && self.registered() && !self.number.trim().is_empty()),
+            },
+            Button::Hangup => match self.call {
+                CallView::Incoming { .. } => ("Reject", "F4", true),
+                CallView::Outgoing { .. } => ("Cancel", "F4", true),
+                CallView::Active { .. } => ("Hang up", "F4", true),
+                CallView::Idle => ("Hang up", "F4", false),
+            },
+            Button::Mute => (
+                if self.muted { "Unmute" } else { "Mute" },
+                "F9",
+                matches!(self.call, CallView::Active { .. }),
+            ),
+            Button::Clear => ("Clear", "Esc", idle && !self.number.is_empty()),
+            Button::Redial => ("Redial", "F5", idle && self.registered() && !self.history.entries.is_empty()),
+        }
+    }
+
+    fn press(&mut self, b: Button, tx: &UnboundedSender<Command>) {
+        if !self.button(b).2 {
+            return;
+        }
+        match b {
+            Button::CallAnswer => self.answer_or_dial(tx),
+            Button::Hangup => self.hangup(tx),
+            Button::Mute => self.toggle_mute(tx),
+            Button::Clear => self.number.clear(),
+            Button::Redial => {
+                let number = self.history.entries[0].number.clone();
+                self.number = number.clone();
+                self.dial(number, tx);
+            }
+        }
+    }
+
+    fn key(&mut self, key: KeyEvent, tx: &UnboundedSender<Command>) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('c') if ctrl => return self.abort("Ctrl-C"),
+            KeyCode::Char('q') if ctrl => return self.quit = true,
+            KeyCode::F(10) => return self.quit = true,
+            KeyCode::Tab => return self.focus = self.focus.next(),
+            KeyCode::BackTab => return self.focus = self.focus.prev(),
+            KeyCode::F(3) => return self.answer_or_dial(tx),
+            KeyCode::F(4) => return self.hangup(tx),
+            KeyCode::F(9) => return self.toggle_mute(tx),
+            KeyCode::F(5) => return self.press(Button::Redial, tx),
+            _ => {}
+        }
+        match self.focus {
+            Focus::Accounts => self.key_accounts(key, tx),
+            Focus::Dialpad => self.key_dialpad(key, tx),
+            Focus::Recent => self.key_recent(key, tx),
+            Focus::Sip => self.key_sip(key),
+            Focus::Events => self.key_events(key),
+        }
+    }
+
+    fn key_accounts(&mut self, key: KeyEvent, tx: &UnboundedSender<Command>) {
+        let n = self.accounts.len();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.account_cursor = (self.account_cursor + n - 1) % n,
+            KeyCode::Down | KeyCode::Char('j') => self.account_cursor = (self.account_cursor + 1) % n,
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                if !matches!(self.call, CallView::Idle) {
+                    self.push_log(true, "hang up before switching accounts".into());
+                    return;
+                }
+                let _ = tx.send(Command::SelectAccount(self.account_cursor));
+                self.focus = Focus::Dialpad;
+            }
+            KeyCode::Char('q') => self.quit = true,
+            _ => {}
+        }
+    }
+
+    fn answer_or_dial(&mut self, tx: &UnboundedSender<Command>) {
+        match self.call {
+            CallView::Incoming { .. } => {
+                let _ = tx.send(Command::Answer);
+            }
+            CallView::Idle if self.registered() && !self.number.trim().is_empty() => {
+                let number = self.number.trim().to_string();
+                self.dial(number, tx);
+            }
+            CallView::Idle if !self.registered() => {
+                self.push_log(true, "not registered: select an account first".into());
+            }
+            _ => {}
+        }
+    }
+
+    fn dial(&mut self, number: String, tx: &UnboundedSender<Command>) {
+        let account = self.active.and_then(|i| self.accounts.get(i)).map(|a| a.name.clone());
+        match self.history.add(&number, account.as_deref()) {
+            Ok(true) => self.recent_cursor = 0,
+            Ok(false) => {}
+            Err(e) => self.push_log(true, format!("recent calls: {e:#}")),
+        }
+        let _ = tx.send(Command::Dial(number));
+    }
+
+    fn key_recent(&mut self, key: KeyEvent, tx: &UnboundedSender<Command>) {
+        let n = self.history.entries.len();
+        if n == 0 {
+            return;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.recent_cursor = self.recent_cursor.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => self.recent_cursor = (self.recent_cursor + 1).min(n - 1),
+            KeyCode::Home => self.recent_cursor = 0,
+            KeyCode::End => self.recent_cursor = n - 1,
+            KeyCode::Enter => {
+                if !matches!(self.call, CallView::Idle) {
+                    return;
+                }
+                if !self.registered() {
+                    return self.push_log(true, "not registered: select an account first".into());
+                }
+                let number = self.history.entries[self.recent_cursor].number.clone();
+                self.number = number.clone();
+                self.dial(number, tx);
+                self.focus = Focus::Dialpad;
+            }
+            KeyCode::Char(' ' | 'e') => self.load_recent(self.recent_cursor),
+            KeyCode::Delete | KeyCode::Char('d') => {
+                if let Err(e) = self.history.remove(self.recent_cursor) {
+                    self.push_log(true, format!("recent calls: {e:#}"));
+                }
+                self.recent_cursor = self.recent_cursor.min(self.history.entries.len().saturating_sub(1));
+            }
+            KeyCode::Char('q') => self.quit = true,
+            _ => {}
+        }
+    }
+
+    /// Copy a recent number into the dialpad for editing / calling.
+    fn load_recent(&mut self, index: usize) {
+        if let Some(entry) = self.history.entries.get(index)
+            && matches!(self.call, CallView::Idle)
+        {
+            self.number = entry.number.clone();
+            self.recent_cursor = index;
+            self.focus = Focus::Dialpad;
+        }
+    }
+
+    fn hangup(&mut self, tx: &UnboundedSender<Command>) {
+        if !matches!(self.call, CallView::Idle) {
+            let _ = tx.send(Command::Hangup);
+        }
+    }
+
+    fn toggle_mute(&mut self, tx: &UnboundedSender<Command>) {
+        if matches!(self.call, CallView::Active { .. }) {
+            let _ = tx.send(Command::ToggleMute);
+        }
+    }
+
+    fn key_dialpad(&mut self, key: KeyEvent, tx: &UnboundedSender<Command>) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match &self.call {
+            CallView::Idle => {
+                if !self.registered() {
+                    if matches!(key.code, KeyCode::Char(_) | KeyCode::Enter) {
+                        self.push_log(true, "dialpad disabled until registered".into());
+                    }
+                    return;
+                }
+                match key.code {
+                    KeyCode::Enter => self.answer_or_dial(tx),
+                    KeyCode::Esc => self.number.clear(),
+                    KeyCode::Backspace => {
+                        self.number.pop();
+                    }
+                    KeyCode::Char('u') if ctrl => self.number.clear(),
+                    KeyCode::Char(c) if !ctrl && is_dial_char(c) => {
+                        self.number.push(c);
+                        self.flash = Some((c, Instant::now()));
+                    }
+                    _ => {}
+                }
+            }
+            CallView::Incoming { .. } => match key.code {
+                KeyCode::Enter => {
+                    let _ = tx.send(Command::Answer);
+                }
+                KeyCode::Esc | KeyCode::Backspace => {
+                    let _ = tx.send(Command::Hangup);
+                }
+                _ => {}
+            },
+            CallView::Outgoing { .. } => {
+                if matches!(key.code, KeyCode::Esc) {
+                    let _ = tx.send(Command::Hangup);
+                }
+            }
+            CallView::Active { .. } => match key.code {
+                KeyCode::Esc => {
+                    let _ = tx.send(Command::Hangup);
+                }
+                KeyCode::Char('m') if !ctrl => {
+                    let _ = tx.send(Command::ToggleMute);
+                }
+                KeyCode::Char(c) if !ctrl && is_dtmf_char(c) => {
+                    let c = c.to_ascii_uppercase();
+                    self.dtmf.push(c);
+                    self.flash = Some((c, Instant::now()));
+                    let _ = tx.send(Command::Dtmf(c));
+                }
+                _ => {}
+            },
+        }
+    }
+
+    fn abort(&mut self, why: &str) {
+        self.push_log(false, format!("{why}: exiting immediately without deregistering"));
+        self.abort = true;
+    }
+
+    fn quit_signal(&mut self, name: &str) {
+        if !self.quit {
+            self.push_log(false, format!("received {name}"));
+        }
+        self.quit = true;
+    }
+
+    fn key_events(&mut self, key: KeyEvent) {
+        let page = self.log_page.max(1);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.log_offset += 1,
+            KeyCode::Down | KeyCode::Char('j') => self.log_offset = self.log_offset.saturating_sub(1),
+            KeyCode::PageUp | KeyCode::Char('b') => self.log_offset += page,
+            KeyCode::PageDown | KeyCode::Char(' ') => self.log_offset = self.log_offset.saturating_sub(page),
+            KeyCode::Home | KeyCode::Char('g') => self.log_offset = usize::MAX,
+            KeyCode::End | KeyCode::Char('G') => self.log_offset = 0,
+            KeyCode::Char('c') => {
+                self.log.clear();
+                self.log_offset = 0;
+            }
+            KeyCode::Char('q') => self.quit = true,
+            _ => {}
+        }
+    }
+
+    fn key_sip(&mut self, key: KeyEvent) {
+        let page = self.sip_page.max(1);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.sip_offset += 1,
+            KeyCode::Down | KeyCode::Char('j') => self.sip_offset = self.sip_offset.saturating_sub(1),
+            KeyCode::PageUp | KeyCode::Char('b') => self.sip_offset += page,
+            KeyCode::PageDown | KeyCode::Char(' ') => self.sip_offset = self.sip_offset.saturating_sub(page),
+            KeyCode::Home | KeyCode::Char('g') => self.sip_offset = usize::MAX,
+            KeyCode::End | KeyCode::Char('G') => self.sip_offset = 0,
+            KeyCode::Left | KeyCode::Char('h') => self.sip_hscroll = self.sip_hscroll.saturating_sub(8),
+            KeyCode::Right | KeyCode::Char('l') => self.sip_hscroll = self.sip_hscroll.saturating_add(8),
+            KeyCode::Char('n') => self.jump_message(true),
+            KeyCode::Char('p') => self.jump_message(false),
+            KeyCode::Char('c') => {
+                self.sip_lines.clear();
+                self.sip_msg_lines.clear();
+                self.sip_offset = 0;
+            }
+            KeyCode::Char('q') => self.quit = true,
+            _ => {}
+        }
+        self.clamp_sip_offset();
+    }
+
+    /// Scroll so the next/previous message header is at the top of the view.
+    fn jump_message(&mut self, forward: bool) {
+        let total = self.sip_lines.len();
+        let top = total.saturating_sub(self.sip_offset + self.sip_page);
+        let mut start = 0;
+        let mut starts = Vec::with_capacity(self.sip_msg_lines.len());
+        for n in &self.sip_msg_lines {
+            starts.push(start);
+            start += n;
+        }
+        let target = if forward {
+            starts.iter().copied().find(|&s| s > top)
+        } else {
+            starts.iter().rev().copied().find(|&s| s < top)
+        };
+        if let Some(t) = target {
+            self.sip_offset = total.saturating_sub(t + self.sip_page);
+        }
+    }
+}
+
+fn is_dial_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "*#+@.:_-;=".contains(c)
+}
+
+fn is_dtmf_char(c: char) -> bool {
+    c.is_ascii_digit() || "*#ABCDabcd".contains(c)
+}
+
+// ----- main loop ----------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    /// Calls were hung up and the account deregistered (or it timed out trying).
+    Graceful,
+    /// Ctrl-C / SIGINT: leave immediately.
+    Aborted,
+}
+
+pub async fn run(
+    terminal: &mut DefaultTerminal,
+    mut app: App,
+    tx: UnboundedSender<Command>,
+    mut rx: UnboundedReceiver<AppEvent>,
+) -> anyhow::Result<Exit> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sighup = signal(SignalKind::hangup())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let mut input = EventStream::new();
+    let mut input_open = true;
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    let mut shutdown_deadline: Option<Instant> = None;
+    let mut terminal_ok = true;
+    loop {
+        // If the terminal has gone away (e.g. SIGHUP) keep running headless
+        // until the controller has deregistered.
+        if terminal_ok && terminal.draw(|f| draw(f, &mut app)).is_err() {
+            terminal_ok = false;
+            app.quit = true;
+        }
+        tokio::select! {
+            ev = input.next(), if input_open => match ev {
+                Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => app.key(key, &tx),
+                Some(Ok(Event::Mouse(m))) => app.mouse(m, &tx),
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => {
+                    input_open = false;
+                    app.quit = true;
+                }
+            },
+            ev = rx.recv() => {
+                match ev {
+                    Some(ev) => app.apply(ev),
+                    None => app.shutdown_complete = true,
+                }
+                while let Ok(ev) = rx.try_recv() {
+                    app.apply(ev);
+                }
+            }
+            _ = sigterm.recv() => app.quit_signal("SIGTERM"),
+            _ = sighup.recv() => app.quit_signal("SIGHUP"),
+            _ = sigint.recv() => app.abort("SIGINT"),
+            _ = tick.tick() => {}
+        }
+        if app.abort {
+            return Ok(Exit::Aborted);
+        }
+        if app.quit && shutdown_deadline.is_none() {
+            app.push_log(false, "shutting down: hanging up and deregistering…".into());
+            let _ = tx.send(Command::Shutdown);
+            shutdown_deadline = Some(Instant::now() + Duration::from_secs(15));
+        }
+        if app.shutdown_complete {
+            app.push_log(false, "shutdown complete".into());
+            if terminal_ok {
+                let _ = terminal.draw(|f| draw(f, &mut app));
+            }
+            return Ok(Exit::Graceful);
+        }
+        if shutdown_deadline.is_some_and(|d| Instant::now() > d) {
+            app.push_log(true, "shutdown timed out; exiting without confirmed deregistration".into());
+            return Ok(Exit::Graceful);
+        }
+    }
+}
+
+// ----- rendering ----------------------------------------------------------
+
+fn panel<'a>(title: &'a str, focused: bool) -> Block<'a> {
+    let style = if focused {
+        Style::new().fg(Color::LightGreen)
+    } else {
+        Style::new().fg(Color::DarkGray)
+    };
+    Block::new()
+        .borders(Borders::ALL)
+        .border_type(if focused { BorderType::Thick } else { BorderType::Rounded })
+        .border_style(style)
+        .title(Span::styled(format!(" {title} "), style.add_modifier(Modifier::BOLD)))
+}
+
+fn reg_style(reg: RegState) -> Style {
+    match reg {
+        RegState::Registered => Style::new().fg(Color::Green).bold(),
+        RegState::Registering | RegState::Unregistering => Style::new().fg(Color::Yellow),
+        RegState::Failed => Style::new().fg(Color::Red).bold(),
+        RegState::Unregistered => Style::new().fg(Color::DarkGray),
+    }
+}
+
+fn draw(f: &mut Frame, app: &mut App) {
+    let [header, body, footer] =
+        Layout::vertical([Constraint::Length(1), Constraint::Min(10), Constraint::Length(1)]).areas(f.area());
+    let [left, right] = Layout::horizontal([Constraint::Length(40), Constraint::Min(30)]).areas(body);
+    let acc_height = (app.accounts.len() as u16 + 2).clamp(3, 10);
+    let [acc_area, pad_area, ctl_area, recent_area] = Layout::vertical([
+        Constraint::Length(acc_height),
+        Constraint::Length(22),
+        Constraint::Length(8),
+        Constraint::Min(3),
+    ])
+    .areas(left);
+    let [sip_area, log_area] =
+        Layout::vertical([Constraint::Min(8), Constraint::Percentage(25)]).areas(right);
+
+    app.hits.clear();
+    app.hits.push((acc_area, Click::Focus(Focus::Accounts)));
+    app.hits.push((pad_area, Click::Focus(Focus::Dialpad)));
+    app.hits.push((sip_area, Click::Focus(Focus::Sip)));
+    app.hits.push((recent_area, Click::Focus(Focus::Recent)));
+    app.hits.push((log_area, Click::Focus(Focus::Events)));
+    draw_header(f, app, header);
+    draw_accounts(f, app, acc_area);
+    draw_dialpad(f, app, pad_area);
+    draw_controls(f, app, ctl_area);
+    draw_recent(f, app, recent_area);
+    draw_log(f, app, log_area);
+    draw_sip(f, app, sip_area);
+    draw_footer(f, app, footer);
+}
+
+fn draw_header(f: &mut Frame, app: &App, area: Rect) {
+    let account = app
+        .active
+        .and_then(|i| app.accounts.get(i))
+        .map(|a| a.name.as_str())
+        .unwrap_or("no account");
+    let call = match &app.call {
+        CallView::Idle => Span::styled("idle", Style::new().fg(Color::DarkGray)),
+        CallView::Outgoing { target, status } => {
+            Span::styled(format!("calling {target} ({status})"), Style::new().fg(Color::Yellow))
+        }
+        CallView::Incoming { from } => Span::styled(
+            format!("☎ INCOMING CALL from {from}"),
+            Style::new().fg(Color::Black).bg(Color::Yellow).bold().add_modifier(Modifier::SLOW_BLINK),
+        ),
+        CallView::Active { peer, since } => Span::styled(
+            format!("in call with {peer} {}", fmt_duration(since.elapsed())),
+            Style::new().fg(Color::Green).bold(),
+        ),
+    };
+    let line = Line::from(vec![
+        Span::styled(" rphone ", Style::new().fg(Color::Black).bg(Color::LightGreen).bold()),
+        Span::raw(" "),
+        Span::styled(account.to_string(), Style::new().bold()),
+        Span::raw(" • "),
+        Span::styled(app.reg_text.clone(), reg_style(app.reg)),
+        Span::raw(" • "),
+        call,
+    ]);
+    f.render_widget(Paragraph::new(line), area);
+}
+
+fn draw_accounts(f: &mut Frame, app: &mut App, area: Rect) {
+    for i in 0..app.accounts.len() {
+        let y = area.y + 1 + i as u16;
+        if y + 1 < area.bottom() {
+            app.hits.push((Rect::new(area.x + 1, y, area.width.saturating_sub(2), 1), Click::Account(i)));
+        }
+    }
+    let focused = app.focus == Focus::Accounts;
+    let items: Vec<ListItem> = app
+        .accounts
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let (marker, style) = if Some(i) == app.active {
+                ("●", reg_style(app.reg))
+            } else {
+                ("○", Style::new().fg(Color::DarkGray))
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{marker} "), style),
+                Span::styled(a.name.clone(), Style::new().bold()),
+                Span::styled(format!("  {}", a.detail), Style::new().fg(Color::DarkGray)),
+            ]))
+        })
+        .collect();
+    let list = List::new(items)
+        .block(panel("Accounts", focused))
+        .highlight_style(if focused {
+            Style::new().bg(Color::DarkGray)
+        } else {
+            Style::new()
+        });
+    let mut state = ListState::default().with_selected(Some(app.account_cursor));
+    f.render_stateful_widget(list, area, &mut state);
+}
+
+fn draw_dialpad(f: &mut Frame, app: &mut App, area: Rect) {
+    let focused = app.focus == Focus::Dialpad;
+    let block = panel("Dialpad", focused);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let enabled = app.registered();
+    let [num_area, status_area, redial_area, keys_area] = Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Length(2),
+        Constraint::Length(3),
+        Constraint::Min(12),
+    ])
+    .areas(inner);
+
+    // Redial button: shows the number it will call.
+    let (_, shortcut, redial_enabled) = app.button(Button::Redial);
+    let last = app.history.entries.first().map(|e| e.number.clone());
+    let (label_style, border) = if redial_enabled {
+        (Style::new().fg(Color::Green).bold(), Style::new().fg(Color::Green))
+    } else {
+        (Style::new().fg(Color::DarkGray), Style::new().fg(Color::DarkGray))
+    };
+    let redial = Paragraph::new(Line::from(vec![
+        Span::styled("Redial ", label_style),
+        Span::styled(
+            last.unwrap_or_else(|| "(no calls yet)".into()),
+            if redial_enabled { Style::new().bold() } else { Style::new().fg(Color::DarkGray) },
+        ),
+        Span::styled(format!(" [{shortcut}]"), Style::new().fg(Color::DarkGray)),
+    ]))
+    .alignment(Alignment::Center)
+    .block(Block::bordered().border_type(BorderType::Rounded).border_style(border));
+    f.render_widget(redial, redial_area);
+    app.hits.push((redial_area, Click::Button(Button::Redial)));
+
+    // Number / DTMF display.
+    let (label, value) = match &app.call {
+        CallView::Active { .. } => ("DTMF", app.dtmf.as_str()),
+        CallView::Incoming { from } => ("From", from.as_str()),
+        CallView::Outgoing { target, .. } => ("To", target.as_str()),
+        CallView::Idle => ("Number", app.number.as_str()),
+    };
+    let cursor = if focused && matches!(app.call, CallView::Idle) && enabled { "▏" } else { "" };
+    let num_style = if enabled { Style::new().bold() } else { Style::new().fg(Color::DarkGray) };
+    let display = Paragraph::new(Line::from(vec![
+        Span::styled(format!("{label}: "), Style::new().fg(Color::DarkGray)),
+        Span::styled(format!("{value}{cursor}"), num_style),
+    ]))
+    .block(Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(Color::DarkGray)));
+    f.render_widget(display, num_area);
+
+    // Context status / hint.
+    let status: Line = match &app.call {
+        CallView::Idle if !enabled => Line::styled("Disabled: not registered", Style::new().fg(Color::Red)),
+        CallView::Idle => Line::styled("Enter call · Esc clear · ⌫ delete", Style::new().fg(Color::DarkGray)),
+        CallView::Outgoing { status, .. } => Line::from(vec![
+            Span::styled(format!("{status}  "), Style::new().fg(Color::Yellow)),
+            Span::styled("Esc cancel", Style::new().fg(Color::DarkGray)),
+        ]),
+        CallView::Incoming { .. } => Line::from(vec![
+            Span::styled("Ringing!  ", Style::new().fg(Color::Yellow).bold()),
+            Span::styled("Enter answer · Esc reject", Style::new().fg(Color::DarkGray)),
+        ]),
+        CallView::Active { since, .. } => Line::from(vec![
+            Span::styled(format!("{}  ", fmt_duration(since.elapsed())), Style::new().fg(Color::Green).bold()),
+            if app.muted {
+                Span::styled("MUTED  ", Style::new().fg(Color::Red).bold())
+            } else {
+                Span::raw("")
+            },
+            Span::styled("Esc hang up · m mute", Style::new().fg(Color::DarkGray)),
+        ]),
+    };
+    f.render_widget(Paragraph::new(status).alignment(Alignment::Center), status_area);
+
+    // Keypad grid.
+    let keys_enabled = enabled && matches!(app.call, CallView::Idle | CallView::Active { .. });
+    let flash = app.flash.filter(|(_, t)| t.elapsed() < Duration::from_millis(200)).map(|(c, _)| c);
+    let rows = Layout::vertical([Constraint::Length(3); 4]).split(keys_area);
+    for (r, row) in KEYPAD.iter().enumerate() {
+        let cols = Layout::horizontal([Constraint::Ratio(1, 3); 3]).split(rows[r]);
+        for (c, (digit, letters)) in row.iter().enumerate() {
+            let lit = flash == Some(*digit);
+            let style = if lit {
+                Style::new().fg(Color::Black).bg(Color::LightGreen).bold()
+            } else if keys_enabled {
+                Style::new().fg(Color::White).bold()
+            } else {
+                Style::new().fg(Color::DarkGray)
+            };
+            let key = Paragraph::new(Line::from(vec![
+                Span::styled(digit.to_string(), style),
+                Span::styled(
+                    if letters.is_empty() { String::new() } else { format!(" {letters}") },
+                    if lit { style } else { Style::new().fg(Color::DarkGray) },
+                ),
+            ]))
+            .alignment(Alignment::Center)
+            .style(if lit { style } else { Style::new() })
+            .block(
+                Block::bordered()
+                    .border_type(BorderType::Rounded)
+                    .border_style(if keys_enabled { Style::new().fg(Color::Gray) } else { Style::new().fg(Color::DarkGray) }),
+            );
+            f.render_widget(key, cols[c]);
+            app.hits.push((cols[c], Click::Key(*digit)));
+        }
+    }
+}
+
+fn draw_controls(f: &mut Frame, app: &mut App, area: Rect) {
+    let block = panel("Controls", false);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let rows = Layout::vertical([Constraint::Length(3); 2]).split(inner);
+    let grid = [[Button::CallAnswer, Button::Hangup], [Button::Mute, Button::Clear]];
+    for (r, row) in grid.iter().enumerate() {
+        let cols = Layout::horizontal([Constraint::Ratio(1, 2); 2]).split(rows[r]);
+        for (c, b) in row.iter().enumerate() {
+            let (label, shortcut, enabled) = app.button(*b);
+            let accent = match b {
+                Button::CallAnswer => Color::Green,
+                Button::Hangup => Color::Red,
+                Button::Mute if app.muted => Color::Yellow,
+                _ => Color::Gray,
+            };
+            let ringing = matches!(app.call, CallView::Incoming { .. }) && *b == Button::CallAnswer;
+            let (label_style, border) = if !enabled {
+                (Style::new().fg(Color::DarkGray), Style::new().fg(Color::DarkGray))
+            } else if ringing {
+                (Style::new().fg(Color::Black).bg(Color::Green).bold(), Style::new().fg(Color::Green))
+            } else {
+                (Style::new().fg(accent).bold(), Style::new().fg(accent))
+            };
+            let widget = Paragraph::new(Line::from(vec![
+                Span::styled(format!("{label} "), label_style),
+                Span::styled(format!("[{shortcut}]"), Style::new().fg(Color::DarkGray)),
+            ]))
+            .alignment(Alignment::Center)
+            .style(if ringing { label_style } else { Style::new() })
+            .block(Block::bordered().border_type(BorderType::Rounded).border_style(border));
+            f.render_widget(widget, cols[c]);
+            app.hits.push((cols[c], Click::Button(*b)));
+        }
+    }
+}
+
+fn draw_recent(f: &mut Frame, app: &mut App, area: Rect) {
+    let focused = app.focus == Focus::Recent;
+    let block = panel("Recent", focused);
+    let inner = block.inner(area);
+    if app.history.entries.is_empty() {
+        let empty = Paragraph::new(Line::styled("No calls yet", Style::new().fg(Color::DarkGray)));
+        return f.render_widget(empty.block(block), area);
+    }
+    let items: Vec<ListItem> = app
+        .history
+        .entries
+        .iter()
+        .map(|e| {
+            ListItem::new(Line::from(vec![
+                Span::styled(format!("{:>6}  ", e.short_time()), Style::new().fg(Color::DarkGray)),
+                Span::styled(e.number.clone(), Style::new().bold()),
+            ]))
+        })
+        .collect();
+    let list = List::new(items).block(block).highlight_style(if focused {
+        Style::new().bg(Color::DarkGray)
+    } else {
+        Style::new()
+    });
+    let mut state = ListState::default().with_selected(Some(app.recent_cursor));
+    f.render_stateful_widget(list, area, &mut state);
+    // Map visible rows to entries for mouse clicks.
+    let first = state.offset();
+    for row in 0..inner.height {
+        let index = first + row as usize;
+        if index >= app.history.entries.len() {
+            break;
+        }
+        app.hits.push((Rect::new(inner.x, inner.y + row, inner.width, 1), Click::Recent(index)));
+    }
+}
+
+fn draw_log(f: &mut Frame, app: &mut App, area: Rect) {
+    let inner = Block::new().borders(Borders::ALL).inner(area);
+    let height = inner.height as usize;
+    let width = (inner.width as usize).saturating_sub(9).max(10); // after "HH:MM:SS "
+    // Wrap every entry by hand so scroll offsets are in screen lines.
+    let mut lines: Vec<Line> = Vec::new();
+    for l in &app.log {
+        let chars: Vec<char> = l.text.chars().collect();
+        let style = if l.error { Style::new().fg(Color::Red) } else { Style::new() };
+        for (i, chunk) in chars.chunks(width).enumerate() {
+            let prefix = if i == 0 { format!("{} ", l.time) } else { " ".repeat(9) };
+            lines.push(Line::from(vec![
+                Span::styled(prefix, Style::new().fg(Color::DarkGray)),
+                Span::styled(chunk.iter().collect::<String>(), style),
+            ]));
+        }
+    }
+    let total = lines.len();
+    // Keep the view still while scrolled back and new events arrive.
+    if app.log_offset > 0 && total > app.log_total {
+        app.log_offset += total - app.log_total;
+    }
+    app.log_total = total;
+    app.log_page = height;
+    app.log_area = area;
+    app.log_offset = app.log_offset.min(total.saturating_sub(height));
+
+    let end = total - app.log_offset;
+    let start = end.saturating_sub(height);
+    let title = if app.log_offset == 0 {
+        "Events".to_string()
+    } else {
+        format!("Events — scrolled ↑{} lines, End to follow", app.log_offset)
+    };
+    let block = panel(&title, app.focus == Focus::Events);
+    let visible: Vec<Line> = lines.drain(start..end).collect();
+    f.render_widget(Paragraph::new(visible).block(block), area);
+}
+
+fn draw_sip(f: &mut Frame, app: &mut App, area: Rect) {
+    let focused = app.focus == Focus::Sip;
+    let title = if app.sip_offset == 0 {
+        format!("SIP messages ({})", app.sip_msg_lines.len())
+    } else {
+        format!("SIP messages ({}) — scrolled ↑{} lines, End to follow", app.sip_msg_lines.len(), app.sip_offset)
+    };
+    let block = panel(&title, focused);
+    let inner = block.inner(area);
+    app.sip_area = area;
+    app.sip_page = inner.height as usize;
+    app.clamp_sip_offset();
+
+    let total = app.sip_lines.len();
+    let end = total.saturating_sub(app.sip_offset);
+    let start = end.saturating_sub(inner.height as usize);
+    let lines: Vec<Line> = app.sip_lines.range(start..end).cloned().collect();
+    let para = if lines.is_empty() {
+        Paragraph::new(Line::styled("No SIP messages yet", Style::new().fg(Color::DarkGray)))
+    } else {
+        Paragraph::new(lines).scroll((0, app.sip_hscroll))
+    };
+    f.render_widget(para.block(block), area);
+}
+
+fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
+    let key = |k: &str| Span::styled(format!(" {k} "), Style::new().fg(Color::Black).bg(Color::Gray));
+    let txt = |t: &str| Span::styled(format!(" {t}  "), Style::new().fg(Color::Gray));
+    let mut spans = vec![key("Tab"), txt("focus"), key("F3"), txt("answer/call"), key("F4"), txt("hang up"), key("F5"), txt("redial"), key("F9"), txt("mute")];
+    match app.focus {
+        Focus::Accounts => spans.extend([key("↑↓"), txt("select"), key("Enter"), txt("register")]),
+        Focus::Recent => spans.extend([
+            key("↑↓"),
+            txt("select"),
+            key("Enter"),
+            txt("call"),
+            key("Space"),
+            txt("edit"),
+            key("Del"),
+            txt("remove"),
+        ]),
+        Focus::Sip => spans.extend([
+            key("↑↓ PgUp PgDn"),
+            txt("scroll"),
+            key("n/p"),
+            txt("next/prev msg"),
+            key("←→"),
+            txt("pan"),
+            key("Home/End"),
+            txt("top/follow"),
+            key("c"),
+            txt("clear"),
+        ]),
+        Focus::Events => spans.extend([
+            key("↑↓ PgUp PgDn"),
+            txt("scroll"),
+            key("Home/End"),
+            txt("top/follow"),
+            key("c"),
+            txt("clear"),
+        ]),
+        Focus::Dialpad => {}
+    }
+    spans.extend([key("Ctrl-Q"), txt("quit")]);
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+fn fmt_duration(d: Duration) -> String {
+    let s = d.as_secs();
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+    } else {
+        format!("{:02}:{:02}", s / 60, s % 60)
+    }
+}

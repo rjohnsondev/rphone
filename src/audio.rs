@@ -1,0 +1,376 @@
+//! PulseAudio I/O: device enumeration, the call audio bridge, and the
+//! ringer / ringback tone generator.
+//!
+//! Each PulseAudio stream lives on its own OS thread using the blocking
+//! "simple" API; the blocking reads/writes give us real-time pacing.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc as std_mpsc;
+use std::thread::JoinHandle;
+
+use anyhow::{Result, anyhow, bail};
+use libpulse_binding as pulse;
+use libpulse_simple_binding::Simple;
+use pulse::callbacks::ListResult;
+use pulse::context::{Context, FlagSet, State as CtxState};
+use pulse::def::BufferAttr;
+use pulse::mainloop::standard::{IterateResult, Mainloop};
+use pulse::operation::State as OpState;
+use pulse::sample::{Format, Spec};
+use pulse::stream::Direction;
+use rvoip_sip::{EndpointAudioFrame, EndpointCall};
+use tokio::sync::mpsc;
+
+use crate::config::DeviceSel;
+
+const APP_NAME: &str = "rphone";
+const CALL_RATE: u32 = 8_000;
+const FRAME_SAMPLES: usize = 160; // 20 ms at 8 kHz
+
+pub type Reporter = Arc<dyn Fn(String) + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub struct Device {
+    pub index: u32,
+    pub name: String,
+    pub description: String,
+}
+
+/// Enumerate PulseAudio sinks (playback) and sources (capture).
+pub fn list_devices() -> Result<(Vec<Device>, Vec<Device>)> {
+    let mut mainloop = Mainloop::new().ok_or_else(|| anyhow!("cannot create PulseAudio mainloop"))?;
+    let mut context = Context::new(&mainloop, APP_NAME)
+        .ok_or_else(|| anyhow!("cannot create PulseAudio context"))?;
+    context
+        .connect(None, FlagSet::NOFLAGS, None)
+        .map_err(|e| anyhow!("cannot connect to PulseAudio: {e}"))?;
+    loop {
+        iterate(&mut mainloop)?;
+        match context.get_state() {
+            CtxState::Ready => break,
+            CtxState::Failed | CtxState::Terminated => bail!("PulseAudio connection failed"),
+            _ => {}
+        }
+    }
+
+    let sinks = Rc::new(RefCell::new(Vec::new()));
+    let sources = Rc::new(RefCell::new(Vec::new()));
+    let introspect = context.introspect();
+    let s = sinks.clone();
+    let op_sinks = introspect.get_sink_info_list(move |item| {
+        if let ListResult::Item(info) = item {
+            s.borrow_mut().push(Device {
+                index: info.index,
+                name: info.name.as_deref().unwrap_or_default().to_string(),
+                description: info.description.as_deref().unwrap_or_default().to_string(),
+            });
+        }
+    });
+    let s = sources.clone();
+    let op_sources = introspect.get_source_info_list(move |item| {
+        if let ListResult::Item(info) = item {
+            s.borrow_mut().push(Device {
+                index: info.index,
+                name: info.name.as_deref().unwrap_or_default().to_string(),
+                description: info.description.as_deref().unwrap_or_default().to_string(),
+            });
+        }
+    });
+    while op_sinks.get_state() == OpState::Running || op_sources.get_state() == OpState::Running {
+        iterate(&mut mainloop)?;
+    }
+    context.disconnect();
+    let sinks = sinks.borrow().clone();
+    let sources = sources.borrow().clone();
+    Ok((sinks, sources))
+}
+
+fn iterate(mainloop: &mut Mainloop) -> Result<()> {
+    match mainloop.iterate(true) {
+        IterateResult::Success(_) => Ok(()),
+        IterateResult::Quit(_) => bail!("PulseAudio mainloop quit"),
+        IterateResult::Err(e) => bail!("PulseAudio mainloop error: {e}"),
+    }
+}
+
+pub fn print_devices() -> Result<()> {
+    let (sinks, sources) = list_devices()?;
+    println!("Playback devices (playback-dev):");
+    for d in &sinks {
+        println!("  {:>3}  {}  ({})", d.index, d.name, d.description);
+    }
+    println!("\nCapture devices (capture-dev):");
+    for d in sources.iter().filter(|d| !d.name.ends_with(".monitor")) {
+        println!("  {:>3}  {}  ({})", d.index, d.name, d.description);
+    }
+    println!("\nUse the index or the name in config.toml; omit or use -1 for the default device.");
+    Ok(())
+}
+
+/// Resolve a configured selector to a PulseAudio device name (`None` = default).
+pub fn resolve_device(sel: Option<&DeviceSel>, playback: bool) -> Result<Option<String>> {
+    match sel {
+        None => Ok(None),
+        Some(DeviceSel::Index(i)) if *i < 0 => Ok(None),
+        Some(DeviceSel::Name(name)) if name.is_empty() || name == "default" => Ok(None),
+        Some(DeviceSel::Name(name)) => Ok(Some(name.clone())),
+        Some(DeviceSel::Index(i)) => {
+            let (sinks, sources) = list_devices()?;
+            let list = if playback { sinks } else { sources };
+            list.into_iter()
+                .find(|d| i64::from(d.index) == *i)
+                .map(|d| Some(d.name))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "no PulseAudio {} with index {i} (see `rphone --list-devices`)",
+                        if playback { "sink" } else { "source" }
+                    )
+                })
+        }
+    }
+}
+
+fn open(
+    direction: Direction,
+    device: Option<&str>,
+    stream_name: &str,
+    rate: u32,
+    channels: u8,
+    latency_ms: u32,
+) -> Result<Simple> {
+    let spec = Spec { format: Format::S16NE, channels, rate };
+    if !spec.is_valid() {
+        bail!("invalid sample spec {rate} Hz x{channels}");
+    }
+    let bytes = (rate * u32::from(channels) * 2 * latency_ms / 1000).max(320);
+    let attr = match direction {
+        Direction::Record => BufferAttr {
+            maxlength: u32::MAX,
+            tlength: u32::MAX,
+            prebuf: u32::MAX,
+            minreq: u32::MAX,
+            fragsize: bytes,
+        },
+        _ => BufferAttr {
+            maxlength: u32::MAX,
+            tlength: bytes,
+            prebuf: u32::MAX,
+            minreq: u32::MAX,
+            fragsize: u32::MAX,
+        },
+    };
+    Simple::new(None, APP_NAME, direction, device, stream_name, &spec, None, Some(&attr))
+        .map_err(|e| anyhow!("PulseAudio {stream_name} ({}): {e}", device.unwrap_or("default")))
+}
+
+fn to_bytes(samples: &[i16]) -> Vec<u8> {
+    samples.iter().flat_map(|s| s.to_ne_bytes()).collect()
+}
+
+/// Bidirectional call audio between an rvoip call and PulseAudio.
+/// Dropping it stops both directions.
+pub struct CallAudio {
+    stop: Arc<AtomicBool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl CallAudio {
+    pub async fn start(
+        call: &EndpointCall,
+        capture: Option<String>,
+        playback: Option<String>,
+        muted: Arc<AtomicBool>,
+        report: Reporter,
+    ) -> Result<Self> {
+        let audio = call.audio().await?;
+        let (sender, mut receiver) = audio.split();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut threads = Vec::new();
+        let mut tasks = Vec::new();
+
+        // Microphone -> call.
+        let (mic_tx, mut mic_rx) = mpsc::unbounded_channel::<Vec<i16>>();
+        {
+            let stop = stop.clone();
+            let report = report.clone();
+            threads.push(std::thread::Builder::new().name("rphone-capture".into()).spawn(
+                move || {
+                    let simple = match open(Direction::Record, capture.as_deref(), "call capture", CALL_RATE, 1, 20) {
+                        Ok(s) => s,
+                        Err(e) => return report(format!("microphone: {e}")),
+                    };
+                    let mut buf = vec![0u8; FRAME_SAMPLES * 2];
+                    while !stop.load(Ordering::Relaxed) {
+                        if let Err(e) = simple.read(&mut buf) {
+                            report(format!("microphone read: {e}"));
+                            break;
+                        }
+                        let samples = if muted.load(Ordering::Relaxed) {
+                            vec![0i16; FRAME_SAMPLES]
+                        } else {
+                            buf.chunks_exact(2).map(|c| i16::from_ne_bytes([c[0], c[1]])).collect()
+                        };
+                        if mic_tx.send(samples).is_err() {
+                            break;
+                        }
+                    }
+                },
+            )?);
+        }
+        tasks.push(tokio::spawn(async move {
+            let mut timestamp = 0u32;
+            while let Some(samples) = mic_rx.recv().await {
+                let frame = EndpointAudioFrame::pcmu_sized_mono_8khz(samples, timestamp);
+                timestamp = timestamp.wrapping_add(FRAME_SAMPLES as u32);
+                if sender.send(frame).await.is_err() {
+                    break;
+                }
+            }
+        }));
+
+        // Call -> speaker.
+        let (spk_tx, spk_rx) = std_mpsc::channel::<EndpointAudioFrame>();
+        tasks.push(tokio::spawn(async move {
+            while let Some(frame) = receiver.recv().await {
+                if spk_tx.send(frame).is_err() {
+                    break;
+                }
+            }
+        }));
+        {
+            let stop = stop.clone();
+            threads.push(std::thread::Builder::new().name("rphone-playback".into()).spawn(
+                move || playback_loop(spk_rx, playback, stop, report),
+            )?);
+        }
+
+        Ok(Self { stop, tasks, threads })
+    }
+}
+
+fn playback_loop(
+    rx: std_mpsc::Receiver<EndpointAudioFrame>,
+    device: Option<String>,
+    stop: Arc<AtomicBool>,
+    report: Reporter,
+) {
+    let mut stream: Option<(Simple, u32, u8)> = None;
+    let mut failed = false;
+    while !stop.load(Ordering::Relaxed) {
+        let frame = match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(frame) => frame,
+            Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std_mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        // Keep latency bounded: if frames piled up, skip to the newest two.
+        let mut frames: Vec<EndpointAudioFrame> = std::iter::once(frame).chain(rx.try_iter()).collect();
+        if frames.len() > 4 {
+            frames.drain(..frames.len() - 2);
+        }
+        for frame in frames {
+            let channels = frame.channels.max(1);
+            let rate = if frame.sample_rate == 0 { CALL_RATE } else { frame.sample_rate };
+            if stream.as_ref().is_none_or(|(_, r, c)| *r != rate || *c != channels) {
+                if failed {
+                    continue;
+                }
+                match open(Direction::Playback, device.as_deref(), "call playback", rate, channels, 60) {
+                    Ok(s) => stream = Some((s, rate, channels)),
+                    Err(e) => {
+                        report(format!("speaker: {e}"));
+                        failed = true;
+                        continue;
+                    }
+                }
+            }
+            if let Some((s, _, _)) = stream.as_ref()
+                && let Err(e) = s.write(&to_bytes(&frame.samples))
+            {
+                report(format!("speaker write: {e}"));
+                stream = None;
+            }
+        }
+    }
+}
+
+impl Drop for CallAudio {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for task in &self.tasks {
+            task.abort();
+        }
+        // Threads exit on their own after their next read/write; don't block.
+        self.threads.clear();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToneKind {
+    /// Incoming call ringer.
+    Ring,
+    /// Local ringback while an outgoing call is alerting.
+    Ringback,
+}
+
+/// Plays a cadenced dual-frequency tone until dropped.
+pub struct TonePlayer {
+    stop: Arc<AtomicBool>,
+}
+
+impl TonePlayer {
+    pub fn start(kind: ToneKind, device: Option<String>, report: Reporter) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let _ = std::thread::Builder::new().name("rphone-tone".into()).spawn(move || {
+            let rate = 8_000u32;
+            let simple = match open(Direction::Playback, device.as_deref(), "ringer", rate, 1, 60) {
+                Ok(s) => s,
+                Err(e) => return report(format!("ringer: {e}")),
+            };
+            // 400 Hz + 450 Hz, 0.4 s on / 0.2 s off / 0.4 s on / 2.0 s off.
+            let (amp, cadence): (f32, &[(bool, u32)]) = match kind {
+                ToneKind::Ring => (0.45, &[(true, 400), (false, 200), (true, 400), (false, 2000)]),
+                ToneKind::Ringback => (0.12, &[(true, 400), (false, 200), (true, 400), (false, 2000)]),
+            };
+            let chunk = (rate / 50) as usize; // 20 ms
+            let mut n: u64 = 0;
+            'outer: loop {
+                for &(on, ms) in cadence {
+                    let chunks = ms / 20;
+                    for _ in 0..chunks {
+                        if flag.load(Ordering::Relaxed) {
+                            break 'outer;
+                        }
+                        let samples: Vec<i16> = (0..chunk)
+                            .map(|_| {
+                                let t = n as f32 / rate as f32;
+                                n += 1;
+                                if !on {
+                                    return 0;
+                                }
+                                let v = (2.0 * std::f32::consts::PI * 400.0 * t).sin()
+                                    + (2.0 * std::f32::consts::PI * 450.0 * t).sin();
+                                (v * 0.5 * amp * i16::MAX as f32) as i16
+                            })
+                            .collect();
+                        if simple.write(&to_bytes(&samples)).is_err() {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            let _ = simple.flush();
+        });
+        Self { stop }
+    }
+}
+
+impl Drop for TonePlayer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}

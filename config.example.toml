@@ -1,0 +1,26 @@
+# ~/.config/rphone/config.toml  (or $XDG_CONFIG_HOME/rphone/config.toml)
+# Keys follow pjsua / Asterisk pjsip.conf naming; kebab-case and snake_case both work.
+
+[general]
+redact-sip-trace = false     # true hides credentials/targets in the SIP pane
+sip-trace-capacity = 2000    # messages kept for scrollback
+log-files = true             # append rphone-sip.log / rphone-events.log in the working dir
+# ring-dev = "alsa_output..." # sink for the ringer (default: the account's playback-dev)
+
+[[accounts]]
+name = "work"
+id = "sip:1001@example.com"                       # AOR (From/To)
+registrar = "sip:pbx.example.com;transport=TLS"   # TLS defaults to port 5061
+username = "1001"                                 # digest auth user
+password = "secret"
+local-port = 5071
+capture-dev = -1          # PulseAudio index or name (`rphone --list-devices`); -1 = default
+playback-dev = -1
+stun-srv = ["stun.l.google.com:19302"]            # first entry used; default port is 3478
+use-srtp = 2              # 0 off, 1 optional, 2 mandatory (or media_encryption = "sdes")
+# allow = ["opus", "alaw", "ulaw"]  # codec preference; default alaw+ulaw. g722 unsupported by rvoip 0.5.1
+# dtmf_mode = "info"      # rfc4733 (default) or info (SIP INFO)
+# tls_ca_file = "/path/to/extra-ca.pem"           # extra CA trusted for SIP TLS
+# outbound_proxy = "sip:proxy.example.com;lr"
+# expiration = 300
+# from_domain = "example.com"
