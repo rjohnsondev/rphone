@@ -18,6 +18,9 @@ pub struct Entry {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct File {
+    /// Account that last registered successfully; reconnected at startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_account: Option<String>,
     /// Most recent first.
     #[serde(default)]
     calls: Vec<Entry>,
@@ -26,6 +29,7 @@ struct File {
 pub struct History {
     path: PathBuf,
     pub entries: Vec<Entry>,
+    pub last_account: Option<String>,
 }
 
 impl History {
@@ -35,14 +39,12 @@ impl History {
 
     /// Load the history; a missing file is an empty history.
     pub fn load(path: PathBuf) -> Result<Self> {
-        let entries = match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str::<File>(&text)
-                .with_context(|| format!("parsing {}", path.display()))?
-                .calls,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        let file = match std::fs::read_to_string(&path) {
+            Ok(text) => toml::from_str::<File>(&text).with_context(|| format!("parsing {}", path.display()))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => File::default(),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        Ok(Self { path, entries })
+        Ok(Self { path, entries: file.calls, last_account: file.last_account })
     }
 
     /// Record a dialled number unless it equals the most recent entry.
@@ -73,8 +75,19 @@ impl History {
         Ok(())
     }
 
+    /// Remember the account that last registered. Returns whether it changed.
+    pub fn set_last_account(&mut self, name: &str) -> Result<bool> {
+        if self.last_account.as_deref() == Some(name) {
+            return Ok(false);
+        }
+        self.last_account = Some(name.to_string());
+        self.save()?;
+        Ok(true)
+    }
+
     fn save(&self) -> Result<()> {
-        write_atomic(&self.path, &toml::to_string(&File { calls: self.entries.clone() })?)
+        let file = File { last_account: self.last_account.clone(), calls: self.entries.clone() };
+        write_atomic(&self.path, &toml::to_string(&file)?)
             .with_context(|| format!("writing {}", self.path.display()))
     }
 }
@@ -122,6 +135,13 @@ mod tests {
         let reloaded = History::load(path).unwrap();
         let numbers: Vec<_> = reloaded.entries.iter().map(|e| e.number.as_str()).collect();
         assert_eq!(numbers, ["0412", "1234", "0412"]);
+        assert_eq!(reloaded.last_account, None);
+        let mut h = reloaded;
+        assert!(h.set_last_account("work").unwrap());
+        assert!(!h.set_last_account("work").unwrap());
+        let reloaded = History::load(h.path.clone()).unwrap();
+        assert_eq!(reloaded.last_account.as_deref(), Some("work"));
+        assert_eq!(reloaded.entries.len(), 3);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

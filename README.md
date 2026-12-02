@@ -8,6 +8,10 @@ PulseAudio for audio, ratatui for the UI.
     rphone --account work              # start on a different account
     rphone --log-file /tmp/rphone.log  # rvoip debug log (RUST_LOG filters it)
 
+At startup rphone registers the account that was last registered successfully
+(remembered as `last_account` in `recent.toml`), or the first account if there is none
+or it no longer exists. `--account` overrides this.
+
 See `config.example.toml` for every key.
 
 ## Keys

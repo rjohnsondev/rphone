@@ -205,6 +205,14 @@ impl App {
         }
     }
 
+    /// Persist the registered account so the next start reconnects to it.
+    fn remember_account(&mut self) {
+        let Some(name) = self.active.and_then(|i| self.accounts.get(i)).map(|a| a.name.clone()) else { return };
+        if let Err(e) = self.history.set_last_account(&name) {
+            self.push_log(true, format!("saving last account: {e:#}"));
+        }
+    }
+
     pub fn apply(&mut self, ev: AppEvent) {
         match ev {
             AppEvent::AccountActive(idx) => {
@@ -214,6 +222,9 @@ impl App {
                 self.push_log(false, format!("account {name} selected"));
             }
             AppEvent::Registration(state, text) => {
+                if state == RegState::Registered && self.reg != RegState::Registered {
+                    self.remember_account();
+                }
                 if state != self.reg || text != self.reg_text {
                     self.push_log(state == RegState::Failed, format!("registration: {text}"));
                 }

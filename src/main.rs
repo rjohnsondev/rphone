@@ -44,13 +44,19 @@ async fn main() -> Result<()> {
         None => Config::default_path()?,
     };
     let config = Config::load(&path)?;
+    let history = history::History::load(history::History::default_path()?)?;
     let initial = match cli.account.as_deref() {
         Some(name) => config
             .accounts
             .iter()
             .position(|a| a.name == name)
             .with_context(|| format!("no account named '{name}' in {}", path.display()))?,
-        None => 0,
+        // Reconnect to the account that last registered; fall back to the first.
+        None => history
+            .last_account
+            .as_deref()
+            .and_then(|name| config.accounts.iter().position(|a| a.name == name))
+            .unwrap_or(0),
     };
 
     // Logs must never go to the terminal the TUI is drawing on.
@@ -73,8 +79,6 @@ async fn main() -> Result<()> {
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-    let history_path = history::History::default_path()?;
-    let history = history::History::load(history_path.clone())?;
     let app = ui::App::new(&config, initial, history);
     let _ = ev_tx.send(sip::AppEvent::Log(format!("config: {}", path.display())));
     let controller = tokio::spawn(sip::run(config, cmd_rx, ev_tx));
