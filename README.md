@@ -48,3 +48,13 @@ REGISTER with `Expires: 0`, and waits up to 15 s for the server to confirm befor
 If the terminal closes, it finishes the deregistration without a display.
 Ctrl-C (or SIGINT) exits at once without touching the network; the registration then
 lapses when the server's expiry runs out.
+
+## Audio and codecs
+
+Audio is captured, and the ringer generated, at 16 kHz. Each microphone frame is resampled
+to the negotiated codec's rate: passed through for AMR-WB, filtered down to 8 kHz for G.711,
+or converted up to 48 kHz stereo for Opus. Received audio plays at whatever rate the codec
+delivers. The Events panel shows the negotiated codec on each call.
+
+By default the SDP offer is AMR-WB (PT 104 bandwidth-efficient and PT 105 octet-aligned,
+16 kHz), then PCMA, PCMU and telephone-event. Override it per account with `allow`.

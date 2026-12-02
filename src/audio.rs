@@ -27,8 +27,9 @@ use tokio::sync::mpsc;
 use crate::config::DeviceSel;
 
 const APP_NAME: &str = "rphone";
-const CALL_RATE: u32 = 8_000;
-const FRAME_SAMPLES: usize = 160; // 20 ms at 8 kHz
+/// Microphone, ringer and default playback rate: wideband 16 kHz.
+const CALL_RATE: u32 = 16_000;
+const FRAME_SAMPLES: usize = (CALL_RATE / 50) as usize; // 20 ms
 
 pub type Reporter = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -166,6 +167,62 @@ fn open(
         .map_err(|e| anyhow!("PulseAudio {stream_name} ({}): {e}", device.unwrap_or("default")))
 }
 
+async fn negotiated_format(call: &EndpointCall) -> Option<(u32, u8)> {
+    let media = call.as_session_handle().negotiated_media().await.ok().flatten()?;
+    (media.clock_rate > 0).then_some((media.clock_rate, media.channels.max(1)))
+}
+
+/// Streaming mono resampler for 20 ms frames: linear interpolation with a
+/// half-band smoothing filter when downsampling. Keeps one sample of history
+/// so frame boundaries stay continuous; output is always `to / 50` samples
+/// per 20 ms input frame.
+pub struct Resampler {
+    from: u32,
+    to: u32,
+    /// Last two (filtered) input samples of the previous frame.
+    history: [f32; 2],
+}
+
+impl Resampler {
+    pub fn new(from: u32, to: u32) -> Self {
+        Self { from, to, history: [0.0; 2] }
+    }
+
+    pub fn process(&mut self, input: &[i16]) -> Vec<i16> {
+        if self.from == self.to || input.is_empty() {
+            return input.to_vec();
+        }
+        // Prepend history: x[0], x[1] are the previous frame's last samples.
+        let mut x: Vec<f32> = Vec::with_capacity(input.len() + 2);
+        x.extend_from_slice(&self.history);
+        x.extend(input.iter().map(|&s| f32::from(s)));
+        if self.to < self.from {
+            // [1 2 1]/4 low-pass to tame aliasing before decimation.
+            let raw = x.clone();
+            for i in 1..raw.len() - 1 {
+                x[i] = 0.25 * raw[i - 1] + 0.5 * raw[i] + 0.25 * raw[i + 1];
+            }
+        }
+        let n = input.len();
+        let out_len = (n as u64 * u64::from(self.to) / u64::from(self.from)) as usize;
+        let step = self.from as f64 / self.to as f64;
+        let out = (0..out_len)
+            .map(|i| {
+                // One-sample delay keeps the filter and interpolation causal.
+                let pos = 1.0 + i as f64 * step;
+                let idx = pos.floor() as usize;
+                let frac = (pos - idx as f64) as f32;
+                let a = x[idx];
+                let b = x[(idx + 1).min(x.len() - 1)];
+                (a + (b - a) * frac).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
+            })
+            .collect();
+        // Raw (unfiltered) tail becomes the next frame's history.
+        self.history = [f32::from(input[n.saturating_sub(2)]), f32::from(input[n - 1])];
+        out
+    }
+}
+
 fn to_bytes(samples: &[i16]) -> Vec<u8> {
     samples.iter().flat_map(|s| s.to_ne_bytes()).collect()
 }
@@ -221,11 +278,38 @@ impl CallAudio {
                 },
             )?);
         }
+        // rvoip rejects frames whose rate/channels differ from the negotiated
+        // codec, so convert the 16 kHz capture to whatever was negotiated
+        // (8 kHz G.711, 16 kHz AMR-WB, 48 kHz stereo Opus). Re-check about
+        // once a second in case a re-INVITE changes the codec.
+        let handle = call.clone();
         tasks.push(tokio::spawn(async move {
+            let mut format: Option<(u32, u8)> = None;
+            let mut resampler = Resampler::new(CALL_RATE, CALL_RATE);
             let mut timestamp = 0u32;
+            let mut frames = 0u32;
             while let Some(samples) = mic_rx.recv().await {
-                let frame = EndpointAudioFrame::pcmu_sized_mono_8khz(samples, timestamp);
-                timestamp = timestamp.wrapping_add(FRAME_SAMPLES as u32);
+                if format.is_none() || frames % 50 == 0 {
+                    let negotiated = negotiated_format(&handle).await;
+                    if negotiated.is_some() && negotiated != format {
+                        let (rate, _) = negotiated.unwrap_or((CALL_RATE, 1));
+                        resampler = Resampler::new(CALL_RATE, rate);
+                        format = negotiated;
+                    }
+                }
+                frames = frames.wrapping_add(1);
+                let Some((rate, channels)) = format else {
+                    continue; // no codec yet (e.g. before the answer's SDP)
+                };
+                let mono = resampler.process(&samples);
+                let per_channel = mono.len() as u32;
+                let pcm = if channels > 1 {
+                    mono.iter().flat_map(|s| std::iter::repeat_n(*s, channels as usize)).collect()
+                } else {
+                    mono
+                };
+                let frame = EndpointAudioFrame::new(pcm, rate, channels, timestamp);
+                timestamp = timestamp.wrapping_add(per_channel);
                 if sender.send(frame).await.is_err() {
                     break;
                 }
@@ -326,7 +410,7 @@ impl TonePlayer {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let _ = std::thread::Builder::new().name("rphone-tone".into()).spawn(move || {
-            let rate = 8_000u32;
+            let rate = CALL_RATE;
             let simple = match open(Direction::Playback, device.as_deref(), "ringer", rate, 1, 60) {
                 Ok(s) => s,
                 Err(e) => return report(format!("ringer: {e}")),
@@ -372,5 +456,38 @@ impl TonePlayer {
 impl Drop for TonePlayer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Resampler;
+
+    fn tone(rate: u32, hz: f32, n: usize, start: usize) -> Vec<i16> {
+        (start..start + n)
+            .map(|i| ((2.0 * std::f32::consts::PI * hz * i as f32 / rate as f32).sin() * 10_000.0) as i16)
+            .collect()
+    }
+
+    #[test]
+    fn frame_sizes_match_target_rate() {
+        for (to, len) in [(8_000, 160), (16_000, 320), (48_000, 960)] {
+            let mut r = Resampler::new(16_000, to);
+            assert_eq!(r.process(&tone(16_000, 440.0, 320, 0)).len(), len, "to {to}");
+        }
+    }
+
+    #[test]
+    fn downsampled_tone_keeps_its_level() {
+        let mut r = Resampler::new(16_000, 8_000);
+        let mut peak = 0i16;
+        for f in 0..10 {
+            let out = r.process(&tone(16_000, 1_000.0, 320, f * 320));
+            if f > 0 {
+                peak = peak.max(out.iter().map(|s| s.abs()).max().unwrap());
+            }
+        }
+        // 1 kHz is well inside the 4 kHz passband: expect most of the amplitude.
+        assert!(peak > 8_000, "peak {peak}");
     }
 }

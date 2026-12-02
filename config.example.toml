@@ -18,7 +18,9 @@ capture-dev = -1          # PulseAudio index or name (`rphone --list-devices`); 
 playback-dev = -1
 stun-srv = ["stun.l.google.com:19302"]            # first entry used; default port is 3478
 use-srtp = 2              # 0 off, 1 optional, 2 mandatory (or media_encryption = "sdes")
-# allow = ["opus", "alaw", "ulaw"]  # codec preference; default alaw+ulaw. g722 unsupported by rvoip 0.5.1
+# allow = ["amr-wb", "alaw", "ulaw"]  # codec preference (default shown). Also: opus,
+#                                      # amr-wb-be / amr-wb-oa for one AMR-WB framing.
+#                                      # g722 is unsupported by rvoip 0.5.1.
 # dtmf_mode = "info"      # rfc4733 (default) or info (SIP INFO)
 # tls_ca_file = "/path/to/extra-ca.pem"           # extra CA trusted for SIP TLS
 # outbound_proxy = "sip:proxy.example.com;lr"

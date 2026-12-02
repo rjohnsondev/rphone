@@ -74,6 +74,12 @@ impl OneOrMany {
     }
 }
 
+/// AMR-WB bandwidth-efficient / octet-aligned payload types (rvoip's numbering).
+pub const AMR_WB_BE: u8 = 104;
+pub const AMR_WB_OA: u8 = 105;
+/// Offered when `allow` is not set: HD voice first, then G.711, then DTMF.
+pub const DEFAULT_CODECS: [u8; 5] = [AMR_WB_BE, AMR_WB_OA, 8, 0, 101];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Transport {
     Udp,
@@ -232,10 +238,14 @@ impl Account {
         Ok(format!("{scheme}:{}@{domain}", self.aor_user()?))
     }
 
-    /// Resolve `allow` to RTP payload types. Returns (payload types, warnings).
-    /// `None` keeps rvoip's default (PCMU, PCMA, telephone-event).
-    pub fn codecs(&self) -> Option<(Vec<u8>, Vec<String>)> {
-        let names: Vec<String> = match self.allow.as_ref()? {
+    /// Resolve `allow` to RTP payload types, in preference order.
+    /// Returns (payload types, warnings). Without `allow` the default is
+    /// AMR-WB (both framings), PCMA, PCMU, telephone-event.
+    pub fn codecs(&self) -> (Vec<u8>, Vec<String>) {
+        let Some(allow) = self.allow.as_ref() else {
+            return (DEFAULT_CODECS.to_vec(), Vec::new());
+        };
+        let names: Vec<String> = match allow {
             OneOrMany::One(s) => s.split([',', ' ']).map(str::to_string).collect(),
             OneOrMany::Many(v) => v.clone(),
         };
@@ -246,14 +256,21 @@ impl Account {
                 "ulaw" | "pcmu" | "g711u" => Some(0),
                 "alaw" | "pcma" | "g711a" => Some(8),
                 "opus" => Some(111),
+                // RFC 4867 framings are separate payload types; offer both.
+                "amr-wb" | "amrwb" | "amr_wb" | "g722.2" => {
+                    pts.extend([AMR_WB_BE, AMR_WB_OA]);
+                    None
+                }
+                "amr-wb-be" => Some(AMR_WB_BE),
+                "amr-wb-oa" | "amr-wb-octet" => Some(AMR_WB_OA),
                 "telephone-event" | "dtmf" => Some(101),
                 "all" => {
-                    pts.extend([111, 8, 0]);
+                    pts.extend([AMR_WB_BE, AMR_WB_OA, 111, 8, 0]);
                     None
                 }
                 "g722" => {
                     warnings.push(
-                        "g722 is not available: rvoip 0.5.1 has no working G.722 encoder/decoder (try opus for wideband)".into(),
+                        "g722 is not available: rvoip 0.5.1 has no working G.722 encoder/decoder (use amr-wb or opus for wideband)".into(),
                     );
                     None
                 }
@@ -273,7 +290,7 @@ impl Account {
         if !pts.contains(&101) {
             pts.push(101);
         }
-        Some((pts, warnings))
+        (pts, warnings)
     }
 
     pub fn dtmf_info(&self) -> bool {
@@ -396,6 +413,17 @@ from_domain="example.net"
         assert_eq!(a.from_uri().unwrap(), "sip:1001@example.net");
         assert_eq!(a.stun_server().as_deref(), Some("stun.example.com"));
         assert_eq!(a.registrar_uri().unwrap(), "sip:pbx.example.com:5061;transport=TLS");
+        assert_eq!(a.codecs().0, DEFAULT_CODECS);
+    }
+
+    #[test]
+    fn codec_allow_list() {
+        let mut config: Config = toml::from_str(SAMPLE).unwrap();
+        let a = &mut config.accounts[0];
+        a.allow = Some(OneOrMany::One("alaw, amr-wb, g722".into()));
+        let (pts, warnings) = a.codecs();
+        assert_eq!(pts, [8, 104, 105, 101]);
+        assert_eq!(warnings.len(), 1);
     }
 
     #[test]

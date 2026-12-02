@@ -200,10 +200,8 @@ impl Controller {
             }
         }
 
-        if let Some((_, warnings)) = account.codecs() {
-            for w in warnings {
-                self.error(format!("{}: {w}", account.name));
-            }
+        for w in account.codecs().1 {
+            self.error(format!("{}: {w}", account.name));
         }
 
         let endpoint = match build_endpoint(&account, &self.config).await {
@@ -215,7 +213,23 @@ impl Controller {
         };
         let (control, events) = endpoint.split();
         self.events = Some(events);
-        match control.register().await {
+        // Keep handling endpoint events (SIP trace, registration state) while
+        // the REGISTER transaction runs, so the UI sees retransmissions live.
+        let result = {
+            let register = control.register();
+            tokio::pin!(register);
+            loop {
+                tokio::select! {
+                    r = &mut register => break r,
+                    ev = next_event(&mut self.events) => match ev {
+                        Ok(Some(ev)) => self.endpoint_event(ev).await,
+                        Ok(None) => self.events = None,
+                        Err(e) => self.error(format!("SIP event error: {e}")),
+                    },
+                }
+            }
+        };
+        match result {
             Ok(()) => self.send(AppEvent::Registration(
                 RegState::Registering,
                 format!("registering with {}", account.registrar),
@@ -297,7 +311,21 @@ impl Controller {
         )
         .await
         {
-            Ok(audio) => self.audio = Some(audio),
+            Ok(audio) => {
+                self.audio = Some(audio);
+                match call.as_session_handle().negotiated_media().await {
+                    Ok(Some(m)) => self.log(format!(
+                        "codec: {}/{}{} (PT {}){}",
+                        m.codec,
+                        m.clock_rate,
+                        if m.channels > 1 { format!("/{}", m.channels) } else { String::new() },
+                        m.payload_type,
+                        m.fmtp.map(|f| format!(" {f}")).unwrap_or_default()
+                    )),
+                    Ok(None) => self.log("codec: not negotiated yet".into()),
+                    Err(e) => self.log(format!("codec: unknown ({e})")),
+                }
+            }
             Err(e) => self.error(format!("audio: {e}")),
         }
     }
@@ -547,9 +575,7 @@ async fn build_endpoint(account: &Account, config: &Config) -> Result<Endpoint> 
             sip.srtp_required = true;
         }
     }
-    if let Some((codecs, _)) = account.codecs() {
-        sip.offered_codecs = codecs;
-    }
+    sip.offered_codecs = account.codecs().0;
     if let Some(stun) = account.stun_server() {
         sip.stun_server = Some(stun);
     }
