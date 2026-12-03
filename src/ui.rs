@@ -12,7 +12,7 @@ use ratatui::DefaultTerminal;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Paragraph};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
@@ -74,6 +74,8 @@ pub struct App {
     muted: bool,
     focus: Focus,
     flash: Option<(char, Instant)>,
+    /// Animation clock for spinners and the in-call link.
+    started: Instant,
     log: VecDeque<LogLine>,
 
     // SIP message trace, pre-rendered into lines for cheap scrolling.
@@ -167,6 +169,7 @@ impl App {
             muted: false,
             focus: Focus::Dialpad,
             flash: None,
+            started: Instant::now(),
             log: VecDeque::new(),
             sip_capacity: config.general.sip_trace_capacity.max(1),
             sip_msg_lines: VecDeque::new(),
@@ -203,6 +206,38 @@ impl App {
         while self.log.len() > 5000 {
             self.log.pop_front();
         }
+    }
+
+    /// Current frame of the braille spinner shown while waiting on the network.
+    fn spinner(&self) -> char {
+        SPINNER[self.frame() % SPINNER.len()]
+    }
+
+    fn frame(&self) -> usize {
+        (self.started.elapsed().as_millis() / FRAME.as_millis()) as usize
+    }
+
+    /// `☎️ ···•····•··· 🏢`: one pulse travels phone→building (our audio; it
+    /// stops while muted) and one travels back (theirs).
+    fn call_link(&self) -> Line<'static> {
+        let n = LINK_DOTS;
+        // Move one cell every other frame.
+        let step = self.frame() / 2;
+        let out = step % n;
+        let back = n - 1 - (step + n / 2) % n;
+        let mut spans = vec![Span::raw("☎️ ")];
+        for i in 0..n {
+            let (ch, style) = if i == out && !self.muted {
+                ('●', Style::new().fg(Color::LightGreen).bold())
+            } else if i == back {
+                ('●', Style::new().fg(Color::LightCyan).bold())
+            } else {
+                ('·', Style::new().fg(Color::DarkGray))
+            };
+            spans.push(Span::styled(ch.to_string(), style));
+        }
+        spans.push(Span::raw(" 🏢"));
+        Line::from(spans)
     }
 
     /// Persist the registered account so the next start reconnects to it.
@@ -677,7 +712,7 @@ pub async fn run(
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut input = EventStream::new();
     let mut input_open = true;
-    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    let mut tick = tokio::time::interval(FRAME);
     let mut shutdown_deadline: Option<Instant> = None;
     let mut terminal_ok = true;
     loop {
@@ -734,6 +769,26 @@ pub async fn run(
 }
 
 // ----- rendering ----------------------------------------------------------
+
+/// ratatui lays out emoji with VS16 (e.g. `☎️`) as two columns, but its diff
+/// treats them as one and redraws the trailing cell, shifting the rest of the
+/// row by one column in terminals like kitty (which clobbered the `🏢`).
+/// Marking the trailing cell as skipped keeps the diff from touching it.
+fn skip_vs16_tails(buf: &mut ratatui::buffer::Buffer, area: Rect) {
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right().saturating_sub(1) {
+            if buf[(x, y)].symbol().contains('\u{FE0F}') {
+                buf[(x + 1, y)].set_diff_option(ratatui::buffer::CellDiffOption::Skip);
+            }
+        }
+    }
+}
+
+/// Redraw/animation interval.
+const FRAME: Duration = Duration::from_millis(100);
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+/// Dots between the phone and the building in the in-call animation.
+const LINK_DOTS: usize = 15;
 
 fn panel<'a>(title: &'a str, focused: bool) -> Block<'a> {
     let style = if focused {
@@ -796,9 +851,10 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         .unwrap_or("no account");
     let call = match &app.call {
         CallView::Idle => Span::styled("idle", Style::new().fg(Color::DarkGray)),
-        CallView::Outgoing { target, status } => {
-            Span::styled(format!("calling {target} ({status})"), Style::new().fg(Color::Yellow))
-        }
+        CallView::Outgoing { target, status } => Span::styled(
+            format!("{} calling {target} ({status})", app.spinner()),
+            Style::new().fg(Color::Yellow),
+        ),
         CallView::Incoming { from } => Span::styled(
             format!("☎ INCOMING CALL from {from}"),
             Style::new().fg(Color::Black).bg(Color::Yellow).bold().add_modifier(Modifier::SLOW_BLINK),
@@ -813,7 +869,13 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         Span::raw(" "),
         Span::styled(account.to_string(), Style::new().bold()),
         Span::raw(" • "),
-        Span::styled(app.reg_text.clone(), reg_style(app.reg)),
+        Span::styled(
+            match app.reg {
+                RegState::Registering | RegState::Unregistering => format!("{} {}", app.spinner(), app.reg_text),
+                _ => app.reg_text.clone(),
+            },
+            reg_style(app.reg),
+        ),
         Span::raw(" • "),
         call,
     ]);
@@ -909,28 +971,41 @@ fn draw_dialpad(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(display, num_area);
 
     // Context status / hint.
-    let status: Line = match &app.call {
-        CallView::Idle if !enabled => Line::styled("Disabled: not registered", Style::new().fg(Color::Red)),
-        CallView::Idle => Line::styled("Enter call · Esc clear · ⌫ delete", Style::new().fg(Color::DarkGray)),
+    let status: Text = match &app.call {
+        CallView::Idle if matches!(app.reg, RegState::Registering | RegState::Unregistering) => Line::styled(
+            format!("{} {}", app.spinner(), app.reg_text),
+            Style::new().fg(Color::Yellow),
+        )
+        .into(),
+        CallView::Idle if !enabled => Line::styled("Disabled: not registered", Style::new().fg(Color::Red)).into(),
+        CallView::Idle => {
+            Line::styled("Enter call · Esc clear · ⌫ delete", Style::new().fg(Color::DarkGray)).into()
+        }
         CallView::Outgoing { status, .. } => Line::from(vec![
-            Span::styled(format!("{status}  "), Style::new().fg(Color::Yellow)),
+            Span::styled(format!("{} {status}  ", app.spinner()), Style::new().fg(Color::Yellow)),
             Span::styled("Esc cancel", Style::new().fg(Color::DarkGray)),
-        ]),
+        ])
+        .into(),
         CallView::Incoming { .. } => Line::from(vec![
             Span::styled("Ringing!  ", Style::new().fg(Color::Yellow).bold()),
             Span::styled("Enter answer · Esc reject", Style::new().fg(Color::DarkGray)),
-        ]),
-        CallView::Active { since, .. } => Line::from(vec![
-            Span::styled(format!("{}  ", fmt_duration(since.elapsed())), Style::new().fg(Color::Green).bold()),
-            if app.muted {
-                Span::styled("MUTED  ", Style::new().fg(Color::Red).bold())
-            } else {
-                Span::raw("")
-            },
-            Span::styled("Esc hang up · m mute", Style::new().fg(Color::DarkGray)),
+        ])
+        .into(),
+        CallView::Active { since, .. } => Text::from(vec![
+            app.call_link(),
+            Line::from(vec![
+                Span::styled(format!("{}  ", fmt_duration(since.elapsed())), Style::new().fg(Color::Green).bold()),
+                if app.muted {
+                    Span::styled("MUTED  ", Style::new().fg(Color::Red).bold())
+                } else {
+                    Span::raw("")
+                },
+                Span::styled("Esc hang up · m mute", Style::new().fg(Color::DarkGray)),
+            ]),
         ]),
     };
     f.render_widget(Paragraph::new(status).alignment(Alignment::Center), status_area);
+    skip_vs16_tails(f.buffer_mut(), status_area);
 
     // Keypad grid.
     let keys_enabled = enabled && matches!(app.call, CallView::Idle | CallView::Active { .. });
@@ -1153,5 +1228,53 @@ fn fmt_duration(d: Duration) -> String {
         format!("{}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
     } else {
         format!("{:02}:{:02}", s / 60, s % 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn app() -> App {
+        let history = History::load(std::env::temp_dir().join("rphone-ui-test-none.toml")).unwrap();
+        App::new(&Config::default(), 0, history)
+    }
+
+    fn link_text(app: &App) -> String {
+        app.call_link().spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn call_link_has_two_pulses_and_one_when_muted() {
+        let mut app = app();
+        for _ in 0..20 {
+            let text = link_text(&app);
+            assert!(text.starts_with("☎️ ") && text.ends_with(" 🏢"));
+            // Two pulses, except on the frame where they pass each other.
+            assert!((1..=2).contains(&text.chars().filter(|&c| c == '●').count()), "{text}");
+            assert_eq!(text.chars().count(), LINK_DOTS + 5); // ☎️ is U+260E U+FE0F
+            app.started -= FRAME * 2;
+        }
+        app.muted = true;
+        for _ in 0..20 {
+            assert_eq!(link_text(&app).chars().filter(|&c| c == '●').count(), 1);
+            app.started -= FRAME * 2;
+        }
+    }
+
+    #[test]
+    fn renders_in_call_dialpad() {
+        let mut app = app();
+        app.reg = RegState::Registered;
+        app.call = CallView::Active { peer: "0412".into(), since: Instant::now() };
+        let mut term = Terminal::new(TestBackend::new(40, 22)).unwrap();
+        term.draw(|f| draw_dialpad(f, &mut app, f.area())).unwrap();
+        let buf = term.backend().buffer();
+        let rows: Vec<String> = (0..9)
+            .map(|y| (0..40).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect();
+        println!("{}", rows.join("\n"));
+        assert!(rows.iter().any(|r| r.contains("☎️") && r.contains("🏢")));
     }
 }
