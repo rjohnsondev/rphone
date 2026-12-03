@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::thread::JoinHandle;
 
@@ -227,9 +227,52 @@ fn to_bytes(samples: &[i16]) -> Vec<u8> {
     samples.iter().flat_map(|s| s.to_ne_bytes()).collect()
 }
 
+/// Live media counters for the UI's call-link animation: frames actually
+/// handed to / received from rvoip, and the loudest frame (RMS) since the UI
+/// last looked.
+#[derive(Debug, Default)]
+pub struct WireStats {
+    pub tx_frames: AtomicU64,
+    pub rx_frames: AtomicU64,
+    tx_peak: AtomicU32,
+    rx_peak: AtomicU32,
+}
+
+impl WireStats {
+    /// A frame of microphone audio was handed to rvoip.
+    pub fn record_tx(&self, samples: &[i16]) {
+        self.tx_frames.fetch_add(1, Ordering::Relaxed);
+        self.tx_peak.fetch_max(rms(samples), Ordering::Relaxed);
+    }
+
+    /// A frame of far-end audio arrived from rvoip.
+    pub fn record_rx(&self, samples: &[i16]) {
+        self.rx_frames.fetch_add(1, Ordering::Relaxed);
+        self.rx_peak.fetch_max(rms(samples), Ordering::Relaxed);
+    }
+
+    /// Loudest outbound frame RMS since the previous call (then resets).
+    pub fn take_tx_peak(&self) -> u32 {
+        self.tx_peak.swap(0, Ordering::Relaxed)
+    }
+
+    pub fn take_rx_peak(&self) -> u32 {
+        self.rx_peak.swap(0, Ordering::Relaxed)
+    }
+}
+
+fn rms(samples: &[i16]) -> u32 {
+    if samples.is_empty() {
+        return 0;
+    }
+    let sum: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    (sum / samples.len() as f64).sqrt() as u32
+}
+
 /// Bidirectional call audio between an rvoip call and PulseAudio.
 /// Dropping it stops both directions.
 pub struct CallAudio {
+    pub stats: Arc<WireStats>,
     stop: Arc<AtomicBool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     threads: Vec<JoinHandle<()>>,
@@ -246,6 +289,7 @@ impl CallAudio {
         let audio = call.audio().await?;
         let (sender, mut receiver) = audio.split();
         let stop = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(WireStats::default());
         let mut threads = Vec::new();
         let mut tasks = Vec::new();
 
@@ -283,6 +327,7 @@ impl CallAudio {
         // (8 kHz G.711, 16 kHz AMR-WB, 48 kHz stereo Opus). Re-check about
         // once a second in case a re-INVITE changes the codec.
         let handle = call.clone();
+        let tx_stats = stats.clone();
         tasks.push(tokio::spawn(async move {
             let mut format: Option<(u32, u8)> = None;
             let mut resampler = Resampler::new(CALL_RATE, CALL_RATE);
@@ -313,13 +358,16 @@ impl CallAudio {
                 if sender.send(frame).await.is_err() {
                     break;
                 }
+                tx_stats.record_tx(&samples);
             }
         }));
 
         // Call -> speaker.
         let (spk_tx, spk_rx) = std_mpsc::channel::<EndpointAudioFrame>();
+        let rx_stats = stats.clone();
         tasks.push(tokio::spawn(async move {
             while let Some(frame) = receiver.recv().await {
+                rx_stats.record_rx(&frame.samples);
                 if spk_tx.send(frame).is_err() {
                     break;
                 }
@@ -332,7 +380,7 @@ impl CallAudio {
             )?);
         }
 
-        Ok(Self { stop, tasks, threads })
+        Ok(Self { stats, stop, tasks, threads })
     }
 }
 

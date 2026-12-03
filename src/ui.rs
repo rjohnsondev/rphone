@@ -1,6 +1,8 @@
 //! Terminal UI: application state, key handling and rendering.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -17,6 +19,7 @@ use ratatui::widgets::{Block, BorderType, Borders, List, ListItem, ListState, Pa
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::config::Config;
+use crate::audio::WireStats;
 use crate::history::History;
 use crate::logfile::LogFiles;
 use crate::sip::{AppEvent, CallView, Command, RegState, SipMessage};
@@ -74,6 +77,8 @@ pub struct App {
     muted: bool,
     focus: Focus,
     flash: Option<(char, Instant)>,
+    /// In-call link animation state.
+    wire: Wire,
     /// Animation clock for spinners and the in-call link.
     started: Instant,
     log: VecDeque<LogLine>,
@@ -169,6 +174,7 @@ impl App {
             muted: false,
             focus: Focus::Dialpad,
             flash: None,
+            wire: Wire::default(),
             started: Instant::now(),
             log: VecDeque::new(),
             sip_capacity: config.general.sip_trace_capacity.max(1),
@@ -217,25 +223,52 @@ impl App {
         (self.started.elapsed().as_millis() / FRAME.as_millis()) as usize
     }
 
-    /// `☎️ ···•····•··· 🏢`: one pulse travels phone→building (our audio; it
-    /// stops while muted) and one travels back (theirs).
+    /// Advance animations that follow real media; called every [`FRAME`].
+    fn tick(&mut self) {
+        self.wire.tick();
+    }
+
+    /// `☎️ ████▌···|·····▐█ 🏢`: two level meters meeting in the middle.
+    /// Green grows rightward from the phone with our voice level, cyan
+    /// leftward from the building with the far end's; both at full volume
+    /// make one solid bar. A half whose audio has stopped arriving shows red
+    /// dots (one-way audio). Sent DTMF digits fly across in amber.
     fn call_link(&self) -> Line<'static> {
         let n = LINK_DOTS;
-        // Move one cell every other frame.
-        let step = self.frame() / 2;
-        let out = step % n;
-        let back = n - 1 - (step + n / 2) % n;
-        let mut spans = vec![Span::raw("☎️ ")];
-        for i in 0..n {
-            let (ch, style) = if i == out && !self.muted {
-                ('●', Style::new().fg(Color::LightGreen).bold())
-            } else if i == back {
-                ('●', Style::new().fg(Color::LightCyan).bold())
-            } else {
-                ('·', Style::new().fg(Color::DarkGray))
-            };
-            spans.push(Span::styled(ch.to_string(), style));
+        let half = n / 2;
+        let w = &self.wire;
+        let dots = |flow: &Flow| {
+            let color = if w.stats.is_some() && !flow.flowing() { Color::Red } else { Color::DarkGray };
+            ('·', Style::new().fg(color))
+        };
+        let mut cells: Vec<(char, Style)> = Vec::with_capacity(n);
+        // Each cell holds two half-cell steps of the meter.
+        let tx_steps = if self.muted { 0 } else { w.tx.steps(half) };
+        let rx_steps = w.rx.steps(half);
+        for i in 0..half {
+            let units = tx_steps.saturating_sub(2 * i).min(2);
+            cells.push(match units {
+                2 => ('█', Style::new().fg(Color::LightGreen)),
+                1 => ('▌', Style::new().fg(Color::LightGreen)),
+                _ => dots(&w.tx),
+            });
         }
+        for j in (0..half).rev() {
+            let units = rx_steps.saturating_sub(2 * j).min(2);
+            cells.push(match units {
+                2 => ('█', Style::new().fg(Color::LightCyan)),
+                1 => ('▐', Style::new().fg(Color::LightCyan)),
+                _ => dots(&w.rx),
+            });
+        }
+        for (digit, sent) in &w.digits {
+            let at = (sent.elapsed().as_millis() / DTMF_CELL_MS) as usize;
+            if at < n {
+                cells[at] = (*digit, Style::new().fg(Color::Rgb(255, 176, 0)).bold());
+            }
+        }
+        let mut spans = vec![Span::raw("☎️ ")];
+        spans.extend(cells.into_iter().map(|(c, st)| Span::styled(c.to_string(), st)));
         spans.push(Span::raw(" 🏢"));
         Line::from(spans)
     }
@@ -250,6 +283,11 @@ impl App {
 
     pub fn apply(&mut self, ev: AppEvent) {
         match ev {
+            AppEvent::Media(stats) => self.wire = Wire { stats: Some(stats), ..Wire::default() },
+            AppEvent::DtmfSent(digit) => {
+                self.wire.digits.retain(|(_, t)| t.elapsed().as_millis() < DTMF_CELL_MS * LINK_DOTS as u128);
+                self.wire.digits.push((digit, Instant::now()));
+            }
             AppEvent::AccountActive(idx) => {
                 self.active = Some(idx);
                 self.account_cursor = idx;
@@ -274,6 +312,7 @@ impl App {
                     }
                     (_, CallView::Idle) if !matches!(self.call, CallView::Idle) => {
                         self.number.clear();
+                        self.wire = Wire::default();
                     }
                     _ => {}
                 }
@@ -744,7 +783,7 @@ pub async fn run(
             _ = sigterm.recv() => app.quit_signal("SIGTERM"),
             _ = sighup.recv() => app.quit_signal("SIGHUP"),
             _ = sigint.recv() => app.abort("SIGINT"),
-            _ = tick.tick() => {}
+            _ = tick.tick() => app.tick(),
         }
         if app.abort {
             return Ok(Exit::Aborted);
@@ -787,8 +826,72 @@ fn skip_vs16_tails(buf: &mut ratatui::buffer::Buffer, area: Rect) {
 /// Redraw/animation interval.
 const FRAME: Duration = Duration::from_millis(100);
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-/// Dots between the phone and the building in the in-call animation.
-const LINK_DOTS: usize = 15;
+/// Cells between the phone and the building in the in-call link; each
+/// participant's level meter gets half.
+const LINK_DOTS: usize = 16;
+/// How long a sent DTMF digit takes to cross one cell of the wire.
+const DTMF_CELL_MS: u128 = 50;
+/// A direction counts as stalled if no frame arrived for this long.
+const STALL: Duration = Duration::from_millis(400);
+
+/// One direction of the in-call link.
+#[derive(Default)]
+struct Flow {
+    /// Frame counter at the previous tick.
+    seen: u64,
+    last_frame: Option<Instant>,
+    /// Smoothed voice level, 0.0 (silence) ..= 1.0 (loud).
+    level: f32,
+}
+
+impl Flow {
+    fn update(&mut self, frames: u64, peak_rms: u32) {
+        if frames != self.seen {
+            self.seen = frames;
+            self.last_frame = Some(Instant::now());
+        }
+        // Instant attack, gentle release so the meter doesn't flicker.
+        self.level = if self.flowing() { level_from_rms(peak_rms).max(self.level * 0.7) } else { 0.0 };
+    }
+
+    fn flowing(&self) -> bool {
+        self.last_frame.is_some_and(|t| t.elapsed() < STALL)
+    }
+
+    /// Meter length in half-cell steps for a meter `cells` long.
+    fn steps(&self, cells: usize) -> usize {
+        (self.level * (cells * 2) as f32).round() as usize
+    }
+}
+
+/// RMS (i16 scale) to 0..=1 over -50..-10 dBFS.
+fn level_from_rms(rms: u32) -> f32 {
+    if rms == 0 {
+        return 0.0;
+    }
+    let dbfs = 20.0 * (rms as f32 / 32768.0).log10();
+    ((dbfs + 50.0) / 40.0).clamp(0.0, 1.0)
+}
+
+/// State behind the in-call `☎️ ··· 🏢` link.
+#[derive(Default)]
+struct Wire {
+    stats: Option<Arc<WireStats>>,
+    tx: Flow,
+    rx: Flow,
+    /// DTMF digits in flight and when they were sent.
+    digits: Vec<(char, Instant)>,
+}
+
+impl Wire {
+    fn tick(&mut self) {
+        if let Some(stats) = self.stats.as_ref() {
+            self.tx.update(stats.tx_frames.load(Ordering::Relaxed), stats.take_tx_peak());
+            self.rx.update(stats.rx_frames.load(Ordering::Relaxed), stats.take_rx_peak());
+        }
+        self.digits.retain(|(_, t)| t.elapsed().as_millis() < DTMF_CELL_MS * LINK_DOTS as u128);
+    }
+}
 
 fn panel<'a>(title: &'a str, focused: bool) -> Block<'a> {
     let style = if focused {
@@ -1245,22 +1348,102 @@ mod tests {
         app.call_link().spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
-    #[test]
-    fn call_link_has_two_pulses_and_one_when_muted() {
+    /// The wire's middle cells (between `☎️ ` and ` 🏢`).
+    fn cells(app: &App) -> Vec<char> {
+        let text = link_text(app);
+        assert!(text.starts_with("☎️ ") && text.ends_with(" 🏢"), "{text}");
+        let cells: Vec<char> = text.chars().skip(3).take(LINK_DOTS).collect();
+        assert_eq!(text.chars().count(), LINK_DOTS + 5); // ☎️ is U+260E U+FE0F
+        cells
+    }
+
+    fn tone(amplitude: i16) -> Vec<i16> {
+        (0..320).map(|i| if i % 2 == 0 { amplitude } else { -amplitude }).collect()
+    }
+
+    /// One 100 ms UI tick with `tx`/`rx` frames of the given amplitude
+    /// (None = nothing arrived in that direction).
+    fn tick(app: &mut App, stats: &WireStats, tx: Option<i16>, rx: Option<i16>) {
+        for _ in 0..5 {
+            if let Some(a) = tx {
+                stats.record_tx(&tone(a));
+            }
+            if let Some(a) = rx {
+                stats.record_rx(&tone(a));
+            }
+        }
+        app.tick();
+    }
+
+    fn in_call() -> (App, Arc<WireStats>) {
         let mut app = app();
-        for _ in 0..20 {
-            let text = link_text(&app);
-            assert!(text.starts_with("☎️ ") && text.ends_with(" 🏢"));
-            // Two pulses, except on the frame where they pass each other.
-            assert!((1..=2).contains(&text.chars().filter(|&c| c == '●').count()), "{text}");
-            assert_eq!(text.chars().count(), LINK_DOTS + 5); // ☎️ is U+260E U+FE0F
-            app.started -= FRAME * 2;
-        }
+        app.call = CallView::Active { peer: "0412".into(), since: Instant::now() };
+        let stats = Arc::new(WireStats::default());
+        app.apply(AppEvent::Media(stats.clone()));
+        (app, stats)
+    }
+
+    fn render(c: &[char]) -> String {
+        c.iter().collect()
+    }
+
+    #[test]
+    fn meters_grow_from_each_end_and_meet_in_the_middle() {
+        let (mut app, stats) = in_call();
+        let half = LINK_DOTS / 2;
+        // Silence: all dots.
+        tick(&mut app, &stats, Some(0), Some(0));
+        assert!(cells(&app).iter().all(|&c| c == '·'), "{}", render(&cells(&app)));
+
+        // Loud on both sides: one solid bar.
+        tick(&mut app, &stats, Some(32_000), Some(32_000));
+        let c = cells(&app);
+        assert!(c.iter().all(|&c| c == '█'), "{}", render(&c));
+        let link = app.call_link();
+        assert_eq!(link.spans[1].style.fg, Some(Color::LightGreen));
+        assert_eq!(link.spans[LINK_DOTS].style.fg, Some(Color::LightCyan));
+
+        // Quiet us, louder them: short green from the left, longer cyan from the right.
+        let mut app2 = in_call();
+        tick(&mut app2.0, &app2.1, Some(1_000), Some(3_000));
+        let c = cells(&app2.0);
+        let tx = c[..half].iter().take_while(|&&ch| ch == '█' || ch == '▌').count();
+        let rx = c[half..].iter().rev().take_while(|&&ch| ch == '█' || ch == '▐').count();
+        assert!(tx > 0 && rx > tx && tx < half && rx < half, "{}", render(&c));
+        assert!(c[half - 1] == '·' && c[half] == '·', "gap in the middle: {}", render(&c));
+
+        // Muted: our half empties.
         app.muted = true;
-        for _ in 0..20 {
-            assert_eq!(link_text(&app).chars().filter(|&c| c == '●').count(), 1);
-            app.started -= FRAME * 2;
-        }
+        tick(&mut app, &stats, Some(0), Some(32_000));
+        let c = cells(&app);
+        assert!(c[..half].iter().all(|&c| c == '·') && c[half..].iter().all(|&c| c == '█'), "{}", render(&c));
+    }
+
+    #[test]
+    fn stalled_direction_shows_red_dots() {
+        let (mut app, stats) = in_call();
+        tick(&mut app, &stats, Some(0), Some(0));
+        std::thread::sleep(STALL + Duration::from_millis(50));
+        tick(&mut app, &stats, Some(0), None);
+        let link = app.call_link();
+        let half = LINK_DOTS / 2;
+        assert_eq!(link.spans[1].style.fg, Some(Color::DarkGray), "ours still flowing");
+        assert_eq!(link.spans[half + 1].style.fg, Some(Color::Red), "theirs stalled");
+        assert_eq!(link.spans[LINK_DOTS].style.fg, Some(Color::Red));
+    }
+
+    #[test]
+    fn sent_dtmf_digit_crosses_the_wire() {
+        let (mut app, stats) = in_call();
+        app.apply(AppEvent::DtmfSent('5'));
+        tick(&mut app, &stats, Some(0), Some(0));
+        let first = cells(&app).iter().position(|&c| c == '5').expect("digit shown");
+        std::thread::sleep(Duration::from_millis(DTMF_CELL_MS as u64 * 3));
+        let later = cells(&app).iter().position(|&c| c == '5').expect("digit still shown");
+        assert!(later > first, "{first} -> {later}");
+        std::thread::sleep(Duration::from_millis(DTMF_CELL_MS as u64 * LINK_DOTS as u64));
+        tick(&mut app, &stats, Some(0), Some(0));
+        assert!(!cells(&app).contains(&'5'));
     }
 
     #[test]

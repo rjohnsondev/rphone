@@ -24,5 +24,9 @@ use-srtp = 2              # 0 off, 1 optional, 2 mandatory (or media_encryption 
 # dtmf_mode = "info"      # rfc4733 (default) or info (SIP INFO)
 # tls_ca_file = "/path/to/extra-ca.pem"           # extra CA trusted for SIP TLS
 # outbound_proxy = "sip:proxy.example.com;lr"
+# TLS accounts default to routing via the registrar (`Route: <registrar;lr>`), so
+# in-call requests (BYE, INFO, re-INVITE) reuse the registered TLS connection
+# even when the far end's Contact is a bare IP the certificate doesn't cover.
+# Set outbound_proxy = "" to turn that off.
 # expiration = 300
 # from_domain = "example.com"

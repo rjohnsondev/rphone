@@ -26,6 +26,13 @@ See `config.example.toml` for every key.
 | Dialpad, idle | digits, `*#+`, letters/`@` for URIs; Enter; Esc; ⌫ | edit number, call, clear |
 | Dialpad, ringing | Enter / Esc | answer / reject (603) |
 | Dialpad, in call | `0-9 * # A-D` / `m` / Esc | send DTMF / mute / hang up |
+
+During a call the dialpad shows a live link, `☎️ ███▌····|···▐████ 🏢`. It is two level meters that meet in the middle:
+
+- **Green:** your voice level, growing rightward from ☎️.
+- **Cyan:** the far end's level, growing leftward from 🏢.
+
+When both sides are at full volume the meters join into one solid bar. If one side's audio stops arriving, its half of the dots turns red, which means one-way audio. The green meter stays empty while muted. Each DTMF digit, once sent, travels across the wire in amber.
 | Recent | ↑↓ / Enter / Space or e / Del or d | select / call it / copy to dialpad / remove |
 | Events | ↑↓ PgUp PgDn, Home/End, mouse wheel, c | scroll, top/follow, clear |
 | SIP messages | ↑↓ PgUp PgDn, Home/End, n/p, ←→, c | scroll, top/follow, next/prev message, pan, clear |

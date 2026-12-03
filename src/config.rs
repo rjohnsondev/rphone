@@ -218,6 +218,25 @@ impl Account {
         Ok(format!("{scheme}:{rest}"))
     }
 
+    /// Outbound proxy to use, if any. An explicit `outbound_proxy` wins (an
+    /// empty string disables it). Otherwise TLS accounts route via the
+    /// registrar: gateways such as Telstra's answer with a Contact holding a
+    /// bare IP, and rvoip would open a fresh TLS connection to that IP for
+    /// BYE/INFO/re-INVITE, failing certificate verification (the cert names
+    /// the registrar host). A Route to the registrar keeps in-dialog requests
+    /// on the registered connection.
+    pub fn outbound_proxy_uri(&self) -> Result<Option<String>> {
+        if let Some(proxy) = self.outbound_proxy.as_deref() {
+            let proxy = strip_angle(proxy).trim();
+            return Ok((!proxy.is_empty()).then(|| proxy.to_string()));
+        }
+        if self.transport()? != Transport::Tls {
+            return Ok(None);
+        }
+        let uri = self.registrar_uri()?;
+        Ok(Some(if uri_param_present(&uri, "lr") { uri } else { format!("{uri};lr") }))
+    }
+
     /// User part of the account AOR (`id`).
     pub fn aor_user(&self) -> Result<String> {
         let (_, rest) = split_scheme(&self.id);
@@ -361,6 +380,13 @@ pub fn uri_param<'a>(uri: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// Host and optional port of a SIP URI.
+fn uri_param_present(uri: &str, name: &str) -> bool {
+    strip_angle(uri)
+        .split(';')
+        .skip(1)
+        .any(|p| p.split('=').next().is_some_and(|k| k.trim().eq_ignore_ascii_case(name)))
+}
+
 pub fn uri_host_port(uri: &str) -> Option<(String, Option<u16>)> {
     let (_, rest) = split_scheme(uri);
     let hostport = rest.split([';', '?']).next()?;
@@ -424,6 +450,26 @@ from_domain="example.net"
         let (pts, warnings) = a.codecs();
         assert_eq!(pts, [8, 104, 105, 101]);
         assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn tls_accounts_route_via_registrar_by_default() {
+        let mut config: Config = toml::from_str(SAMPLE).unwrap();
+        let a = &mut config.accounts[0];
+        assert_eq!(
+            a.outbound_proxy_uri().unwrap().as_deref(),
+            Some("sip:pbx.example.com:5061;transport=TLS;lr")
+        );
+        a.outbound_proxy = Some("<sip:sbc.example.com;transport=TLS;lr>".into());
+        assert_eq!(a.outbound_proxy_uri().unwrap().as_deref(), Some("sip:sbc.example.com;transport=TLS;lr"));
+        a.outbound_proxy = Some(String::new());
+        assert_eq!(a.outbound_proxy_uri().unwrap(), None, "empty string opts out");
+        a.outbound_proxy = None;
+        a.registrar = "sip:pbx.example.com".into();
+        a.transport = None;
+        if a.transport().unwrap() != Transport::Tls {
+            assert_eq!(a.outbound_proxy_uri().unwrap(), None, "UDP: no proxy unless configured");
+        }
     }
 
     #[test]

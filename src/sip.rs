@@ -64,6 +64,10 @@ pub enum AppEvent {
     Registration(RegState, String),
     Call(CallView),
     Muted(bool),
+    /// Media is flowing for the current call; counters for the UI animation.
+    Media(Arc<crate::audio::WireStats>),
+    /// A DTMF digit was sent successfully.
+    DtmfSent(char),
     Sip(SipMessage),
     Log(String),
     Error(String),
@@ -131,6 +135,11 @@ pub async fn run(config: Config, mut rx: UnboundedReceiver<Command>, tx: Unbound
     c.send(AppEvent::ShutdownComplete);
 }
 
+/// How long to wait for each call to finish hanging up during teardown.
+const HANGUP_WAIT: Duration = Duration::from_secs(5);
+/// How long to wait for the registrar to confirm the un-REGISTER.
+const UNREGISTER_WAIT: Duration = Duration::from_secs(4);
+
 async fn next_event(events: &mut Option<EndpointEvents>) -> rvoip_sip::Result<Option<EndpointEvent>> {
     match events {
         Some(events) => events.next().await,
@@ -184,6 +193,11 @@ impl Controller {
         self.account = Some(idx);
         self.send(AppEvent::AccountActive(idx));
         self.send(AppEvent::Registration(RegState::Registering, format!("starting {}", account.name)));
+        if account.outbound_proxy.is_none()
+            && let Ok(Some(proxy)) = account.outbound_proxy_uri()
+        {
+            self.log(format!("TLS: routing via registrar {proxy} (set outbound_proxy = \"\" to disable)"));
+        }
 
         self.devices = Devices {
             capture: self.device(account.capture_dev.as_ref(), false, "capture-dev"),
@@ -250,37 +264,18 @@ impl Controller {
     }
 
     /// Drop calls, deregister and shut down the current endpoint.
+    /// Hang up every call, then deregister and shut the endpoint down.
+    /// Used on exit and when switching accounts.
     async fn teardown(&mut self) {
         self.stop_media();
-        if let Some(incoming) = self.incoming.take() {
-            let _ = incoming.decline().await;
-        }
-        if let Some(call) = self.call.take() {
-            let _ = call.call.hangup_and_wait(Some(Duration::from_secs(3))).await;
+        if self.incoming.is_some() || self.call.is_some() {
+            self.hangup_all().await;
         }
         if let Some(control) = self.control.take() {
             let name = self.account_cfg().map(|a| a.name.clone()).unwrap_or_default();
             self.send(AppEvent::Registration(RegState::Unregistering, format!("deregistering {name}")));
-            // Keep pumping events so the un-REGISTER exchange shows in the trace.
-            let unregister = control.unregister_and_wait(Some(Duration::from_secs(4)));
-            tokio::pin!(unregister);
-            let result = loop {
-                tokio::select! {
-                    r = &mut unregister => break r,
-                    ev = next_event(&mut self.events) => match ev {
-                        Ok(Some(EndpointEvent::SipTrace(t))) => self.send(AppEvent::Sip(trace(t))),
-                        Ok(Some(_)) => {}
-                        _ => self.events = None,
-                    },
-                }
-            };
-            if let Err(e) = result {
+            if let Err(e) = self.pump(control.unregister_and_wait(Some(UNREGISTER_WAIT))).await {
                 self.log(format!("deregister: {e}"));
-            }
-            while let Some(ev) = self.events.as_mut().and_then(|e| e.try_next()) {
-                if let EndpointEvent::SipTrace(t) = ev {
-                    self.send(AppEvent::Sip(trace(t)));
-                }
             }
             if let Err(e) = control.shutdown().await {
                 self.log(format!("endpoint shutdown: {e}"));
@@ -289,6 +284,58 @@ impl Controller {
         }
         self.events = None;
         self.send(AppEvent::Call(CallView::Idle));
+    }
+
+    /// End the ringing incoming call and the current call, waiting for each
+    /// to finish (BYE answered / CANCEL completed) before returning.
+    async fn hangup_all(&mut self) {
+        if let Some(incoming) = self.incoming.take() {
+            let from = incoming.from().to_string();
+            match self.pump(incoming.decline()).await {
+                Ok(()) => self.log(format!("rejected call from {from} before deregistering")),
+                Err(e) => self.error(format!("reject {from}: {e}")),
+            }
+        }
+        if let Some(call) = self.call.take() {
+            self.log(format!("hanging up {} before deregistering", call.peer));
+            match self.pump(call.call.hangup_and_wait(Some(HANGUP_WAIT))).await {
+                Ok(reason) => self.log(format!("call with {} ended: {reason}", call.peer)),
+                Err(e) => self.error(format!("hangup {}: {e}", call.peer)),
+            }
+        }
+        self.send(AppEvent::Call(CallView::Idle));
+    }
+
+    /// Await `fut` while still servicing endpoint events: SIP traces reach
+    /// the UI, and any call that arrives meanwhile is turned away so nothing
+    /// is left up when we deregister.
+    async fn pump<T>(&mut self, fut: impl std::future::Future<Output = T>) -> T {
+        tokio::pin!(fut);
+        let result = loop {
+            tokio::select! {
+                r = &mut fut => break r,
+                ev = next_event(&mut self.events) => match ev {
+                    Ok(Some(ev)) => self.teardown_event(ev).await,
+                    _ => self.events = None,
+                },
+            }
+        };
+        while let Some(ev) = self.events.as_mut().and_then(|e| e.try_next()) {
+            self.teardown_event(ev).await;
+        }
+        result
+    }
+
+    async fn teardown_event(&mut self, ev: EndpointEvent) {
+        match ev {
+            EndpointEvent::SipTrace(t) => self.send(AppEvent::Sip(trace(t))),
+            EndpointEvent::IncomingCall(incoming) => {
+                let from = incoming.from().to_string();
+                let _ = incoming.reject(480, "Temporarily Unavailable").await;
+                self.log(format!("rejected call from {from}: shutting down"));
+            }
+            _ => {}
+        }
     }
 
     // ----- calls ----------------------------------------------------------
@@ -312,6 +359,7 @@ impl Controller {
         .await
         {
             Ok(audio) => {
+                self.send(AppEvent::Media(audio.stats.clone()));
                 self.audio = Some(audio);
                 match call.as_session_handle().negotiated_media().await {
                     Ok(Some(m)) => self.log(format!(
@@ -407,8 +455,9 @@ impl Controller {
         } else {
             call.call.send_dtmf(digit).await
         };
-        if let Err(e) = result {
-            self.error(format!("DTMF {digit}: {e}"));
+        match result {
+            Ok(_) => self.send(AppEvent::DtmfSent(digit)),
+            Err(e) => self.error(format!("DTMF {digit}: {e}")),
         }
     }
 
@@ -606,7 +655,7 @@ async fn build_endpoint(account: &Account, config: &Config) -> Result<Endpoint> 
     if let Some(expires) = account.expires {
         builder = builder.expires(expires);
     }
-    if let Some(proxy) = account.outbound_proxy.as_deref() {
+    if let Some(proxy) = account.outbound_proxy_uri()? {
         builder = builder.outbound_proxy(proxy);
     }
     builder.build().await.context("starting SIP endpoint")
