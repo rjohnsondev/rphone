@@ -284,6 +284,7 @@ impl CallAudio {
         capture: Option<String>,
         playback: Option<String>,
         muted: Arc<AtomicBool>,
+        recorder: Option<crate::recorder::Recorder>,
         report: Reporter,
     ) -> Result<Self> {
         let audio = call.audio().await?;
@@ -328,12 +329,16 @@ impl CallAudio {
         // once a second in case a re-INVITE changes the codec.
         let handle = call.clone();
         let tx_stats = stats.clone();
+        let tx_recorder = recorder.clone();
         tasks.push(tokio::spawn(async move {
             let mut format: Option<(u32, u8)> = None;
             let mut resampler = Resampler::new(CALL_RATE, CALL_RATE);
             let mut timestamp = 0u32;
             let mut frames = 0u32;
             while let Some(samples) = mic_rx.recv().await {
+                if let Some(r) = tx_recorder.as_ref() {
+                    r.local(&samples);
+                }
                 if format.is_none() || frames % 50 == 0 {
                     let negotiated = negotiated_format(&handle).await;
                     if negotiated.is_some() && negotiated != format {
@@ -368,6 +373,9 @@ impl CallAudio {
         tasks.push(tokio::spawn(async move {
             while let Some(frame) = receiver.recv().await {
                 rx_stats.record_rx(&frame.samples);
+                if let Some(r) = recorder.as_ref() {
+                    r.remote(&frame.samples, frame.sample_rate, frame.channels);
+                }
                 if spk_tx.send(frame).is_err() {
                     break;
                 }

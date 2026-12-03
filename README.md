@@ -50,8 +50,8 @@ in most terminals.
 
 ## Logs and exit
 
-Each session appends to two files in the directory rphone is started from:
-`rphone-sip.log` (every SIP message in full) and `rphone-events.log` (everything in the
+Each session appends to two files in `$XDG_STATE_HOME/rphone` (default
+`~/.local/state/rphone`): `rphone-sip.log` (every SIP message in full) and `rphone-events.log` (everything in the
 Events panel, with full timestamps). Set `log-files = false` under `[general]` to turn this off.
 
 On exit (Ctrl-Q, F10, SIGTERM or SIGHUP) rphone hangs up any call, sends a
@@ -59,6 +59,16 @@ REGISTER with `Expires: 0`, and waits up to 15 s for the server to confirm befor
 If the terminal closes, it finishes the deregistration without a display.
 Ctrl-C (or SIGINT) exits at once without touching the network; the registration then
 lapses when the server's expiry runs out.
+
+## Call recording
+
+Set `record-calls = true` under `[general]` to record every call to
+`$XDG_STATE_HOME/rphone/recordings` (default `~/.local/state/rphone/recordings`) as a
+16 kHz, 16-bit stereo WAV. The left channel is what you sent (silent while muted) and the
+right channel is the other party. Recording starts with the first audio, including early
+media such as announcements before answer. Files are named with an RFC 3339 UTC start
+time (`:` written as `-`), the other party's number and the account, e.g.
+`2026-12-04T23-45-00Z_+61291645159_telstra.wav`.
 
 ## Audio and codecs
 

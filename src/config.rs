@@ -32,9 +32,14 @@ pub struct General {
     #[serde(alias = "ring-dev")]
     pub ring_dev: Option<DeviceSel>,
     /// Append SIP messages and events to rphone-sip.log / rphone-events.log
-    /// in the working directory.
+    /// in `$XDG_STATE_HOME/rphone`
+    /// (default `~/.local/state/rphone`).
     #[serde(alias = "log-files")]
     pub log_files: bool,
+    /// Record every call to a two-channel WAV (left: us, right: the far end)
+    /// in `$XDG_STATE_HOME/rphone/recordings`.
+    #[serde(alias = "record-calls")]
+    pub record_calls: bool,
 }
 
 impl Default for General {
@@ -44,6 +49,7 @@ impl Default for General {
             sip_trace_capacity: 2000,
             ring_dev: None,
             log_files: true,
+            record_calls: false,
         }
     }
 }

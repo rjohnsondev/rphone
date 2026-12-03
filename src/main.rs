@@ -4,6 +4,7 @@ mod audio;
 mod config;
 mod history;
 mod logfile;
+mod recorder;
 mod sip;
 mod ui;
 

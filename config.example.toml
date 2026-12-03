@@ -4,7 +4,9 @@
 [general]
 redact-sip-trace = false     # true hides credentials/targets in the SIP pane
 sip-trace-capacity = 2000    # messages kept for scrollback
-log-files = true             # append rphone-sip.log / rphone-events.log in the working dir
+log-files = true             # append rphone-sip.log / rphone-events.log in ~/.local/state/rphone
+record-calls = false         # true: record every call to ~/.local/state/rphone/recordings
+#                              # as stereo WAV (left: you, right: the other party)
 # ring-dev = "alsa_output..." # sink for the ringer (default: the account's playback-dev)
 
 [[accounts]]

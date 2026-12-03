@@ -345,7 +345,32 @@ impl Controller {
         self.audio = None;
     }
 
-    async fn start_audio(&mut self, call: &EndpointCall) {
+    /// Open a recording for a call with `peer` if `record-calls` is on.
+    fn recorder(&self, peer: &str) -> Option<crate::recorder::Recorder> {
+        if !self.config.general.record_calls {
+            return None;
+        }
+        let account = self.account_cfg().map(|a| a.name.clone()).unwrap_or_default();
+        let path = match crate::recorder::recordings_dir() {
+            Ok(dir) => dir.join(crate::recorder::file_name(chrono::Utc::now(), peer, &account)),
+            Err(e) => {
+                self.error(format!("recording: {e:#}"));
+                return None;
+            }
+        };
+        match crate::recorder::Recorder::start(&path, self.reporter()) {
+            Ok(r) => {
+                self.log(format!("recording to {}", path.display()));
+                Some(r)
+            }
+            Err(e) => {
+                self.error(format!("recording: {e:#}"));
+                None
+            }
+        }
+    }
+
+    async fn start_audio(&mut self, call: &EndpointCall, peer: &str) {
         if self.audio.is_some() {
             return;
         }
@@ -354,6 +379,7 @@ impl Controller {
             self.devices.capture.clone(),
             self.devices.playback.clone(),
             self.muted.clone(),
+            self.recorder(peer),
             self.reporter(),
         )
         .await
@@ -413,7 +439,7 @@ impl Controller {
             Ok(call) => {
                 self.muted.store(false, Ordering::Relaxed);
                 self.send(AppEvent::Muted(false));
-                self.start_audio(&call).await;
+                self.start_audio(&call, &from).await;
                 self.call = Some(Call { call, peer: from.clone(), answered: true });
                 self.send(AppEvent::Call(CallView::Active { peer: from, since: Instant::now() }));
             }
@@ -516,11 +542,11 @@ impl Controller {
                 if !self.is_current(&call_id) {
                     return;
                 }
-                let call = self.call.as_ref().map(|c| c.call.clone()).expect("current call");
+                let (call, peer) = self.call.as_ref().map(|c| (c.call.clone(), c.peer.clone())).expect("current call");
                 if has_sdp {
                     // Early media (e.g. 183 Session Progress): play the far end's tones.
                     self.tone = None;
-                    self.start_audio(&call).await;
+                    self.start_audio(&call, &peer).await;
                 } else if status_code == 180 && self.audio.is_none() && self.tone.is_none() {
                     self.tone = Some(TonePlayer::start(ToneKind::Ringback, self.devices.playback.clone(), self.reporter()));
                 }
@@ -535,7 +561,8 @@ impl Controller {
                     return;
                 }
                 self.tone = None;
-                self.start_audio(&call).await;
+                let peer = self.call.as_ref().map(|c| c.peer.clone()).unwrap_or_default();
+                self.start_audio(&call, &peer).await;
                 let peer = match self.call.as_mut() {
                     Some(c) => {
                         c.answered = true;

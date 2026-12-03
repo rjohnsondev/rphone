@@ -1,14 +1,29 @@
-//! Plain-text logs written to the current working directory:
-//! `rphone-sip.log` (every SIP message) and `rphone-events.log` (UI events).
+//! Plain-text logs written to `$XDG_STATE_HOME/rphone` (default
+//! `~/.local/state/rphone`): `rphone-sip.log` (every SIP message) and
+//! `rphone-events.log` (UI events).
 
 use std::fs::{File, OpenOptions};
 use std::io::{LineWriter, Write};
 use std::path::PathBuf;
 
+use anyhow::{Context, Result};
+
 use crate::sip::SipMessage;
 
 pub const SIP_LOG: &str = "rphone-sip.log";
 pub const EVENTS_LOG: &str = "rphone-events.log";
+
+/// `$XDG_STATE_HOME/rphone`, falling back to `~/.local/state/rphone`.
+pub fn log_dir() -> Result<PathBuf> {
+    let base = match std::env::var_os("XDG_STATE_HOME") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => {
+            let home = std::env::var_os("HOME").context("HOME is not set")?;
+            PathBuf::from(home).join(".local").join("state")
+        }
+    };
+    Ok(base.join("rphone"))
+}
 
 pub struct LogFiles {
     sip: Option<LineWriter<File>>,
@@ -20,11 +35,19 @@ impl LogFiles {
         Self { sip: None, events: None }
     }
 
-    /// Open both logs in append mode. Returns the logs plus any open errors.
+    /// Open both logs in append mode in [`log_dir`], creating it if needed.
+    /// Returns the logs plus any open errors.
     pub fn open() -> (Self, Vec<String>) {
         let mut errors = Vec::new();
+        let dir = match log_dir().and_then(|d| {
+            std::fs::create_dir_all(&d).with_context(|| format!("cannot create {}", d.display()))?;
+            Ok(d)
+        }) {
+            Ok(d) => d,
+            Err(e) => return (Self::disabled(), vec![format!("logs disabled: {e:#}")]),
+        };
         let mut open = |name: &str| -> Option<LineWriter<File>> {
-            let path = std::env::current_dir().map(|d| d.join(name)).unwrap_or_else(|_| PathBuf::from(name));
+            let path = dir.join(name);
             match OpenOptions::new().create(true).append(true).open(&path) {
                 Ok(f) => Some(LineWriter::new(f)),
                 Err(e) => {
