@@ -22,6 +22,8 @@ use-srtp = 2              # 0 off, 1 optional, 2 mandatory (or media_encryption 
 #                                      # amr-wb-be / amr-wb-oa for one AMR-WB framing.
 #                                      # g722 is unsupported by rvoip 0.5.1.
 # dtmf_mode = "info"      # rfc4733 (default) or info (SIP INFO)
+# 100rel = "yes"          # no / yes / required. Defaults to no on TLS: rvoip
+#                         # cannot PRACK a reliable 183 whose Contact is a bare IP.
 # tls_ca_file = "/path/to/extra-ca.pem"           # extra CA trusted for SIP TLS
 # outbound_proxy = "sip:proxy.example.com;lr"
 # TLS accounts default to routing via the registrar (`Route: <registrar;lr>`), so

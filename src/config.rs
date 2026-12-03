@@ -174,6 +174,18 @@ pub struct Account {
     /// pjsip `dtmf_mode`:`rfc4733` (default, RTP events) or `info` (SIP INFO).
     #[serde(default, alias = "dtmf-mode")]
     pub dtmf_mode: Option<String>,
+    /// pjsip `100rel`: `no`, `yes` (advertise `Supported: 100rel`) or
+    /// `required`. Defaults to `no` on TLS, `yes` otherwise.
+    #[serde(default, rename = "100rel", alias = "use_100rel", alias = "use-100rel")]
+    pub use_100rel: Option<String>,
+}
+
+/// RFC 3262 reliable provisional responses policy for outgoing INVITEs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rel100 {
+    No,
+    Yes,
+    Required,
 }
 
 impl Account {
@@ -235,6 +247,25 @@ impl Account {
         }
         let uri = self.registrar_uri()?;
         Ok(Some(if uri_param_present(&uri, "lr") { uri } else { format!("{uri};lr") }))
+    }
+
+    /// 100rel policy. TLS defaults to `No`: a reliable 18x must be PRACKed
+    /// while the dialog is still early, and rvoip sends that PRACK directly
+    /// to the 18x Contact. When that Contact is a bare IP (Telstra
+    /// BroadWorks), the new TLS connection fails certificate verification,
+    /// no PRACK is sent, and the far end withholds its 200 OK: you hear early
+    /// media but the call never connects. Without `Supported: 100rel` the
+    /// far end sends ordinary 18x responses instead.
+    pub fn rel100(&self) -> Result<Rel100> {
+        match self.use_100rel.as_deref().map(|v| v.trim().to_ascii_lowercase()) {
+            None => Ok(if self.transport()? == Transport::Tls { Rel100::No } else { Rel100::Yes }),
+            Some(v) => match v.as_str() {
+                "no" | "off" | "false" | "0" | "none" => Ok(Rel100::No),
+                "yes" | "on" | "true" | "1" | "supported" => Ok(Rel100::Yes),
+                "required" | "require" => Ok(Rel100::Required),
+                _ => bail!("account '{}': 100rel must be no, yes or required (got '{v}')", self.name),
+            },
+        }
     }
 
     /// User part of the account AOR (`id`).
@@ -470,6 +501,22 @@ from_domain="example.net"
         if a.transport().unwrap() != Transport::Tls {
             assert_eq!(a.outbound_proxy_uri().unwrap(), None, "UDP: no proxy unless configured");
         }
+    }
+
+    #[test]
+    fn tls_accounts_disable_100rel_by_default() {
+        let mut config: Config = toml::from_str(SAMPLE).unwrap();
+        let a = &mut config.accounts[0];
+        assert_eq!(a.transport().unwrap(), Transport::Tls);
+        assert_eq!(a.rel100().unwrap(), Rel100::No);
+        a.use_100rel = Some("required".into());
+        assert_eq!(a.rel100().unwrap(), Rel100::Required);
+        a.use_100rel = Some("bogus".into());
+        assert!(a.rel100().is_err());
+        a.use_100rel = None;
+        a.transport = Some("udp".into());
+        a.registrar = "sip:pbx.example.com".into();
+        assert_eq!(a.rel100().unwrap(), Rel100::Yes);
     }
 
     #[test]

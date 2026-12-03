@@ -11,12 +11,12 @@ use anyhow::{Context, Result};
 use rvoip_sip::{
     Config as SipConfig, Endpoint, EndpointCall, EndpointControl, EndpointEvent, EndpointEvents,
     EndpointIncomingCall, EndpointProfile, EndpointRegistrationStatus, EndpointSipTrace,
-    EndpointTransport, SipTraceDirection,
+    EndpointTransport, RelUsage, SipTraceDirection,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use crate::audio::{CallAudio, Reporter, ToneKind, TonePlayer, resolve_device};
-use crate::config::{Account, Config, SrtpPolicy, Transport, uri_host_port};
+use crate::config::{Account, Config, Rel100, SrtpPolicy, Transport, uri_host_port};
 
 #[derive(Debug)]
 pub enum Command {
@@ -625,6 +625,11 @@ async fn build_endpoint(account: &Account, config: &Config) -> Result<Endpoint> 
         }
     }
     sip.offered_codecs = account.codecs().0;
+    sip.use_100rel = match account.rel100()? {
+        Rel100::No => RelUsage::NotSupported,
+        Rel100::Yes => RelUsage::Supported,
+        Rel100::Required => RelUsage::Required,
+    };
     if let Some(stun) = account.stun_server() {
         sip.stun_server = Some(stun);
     }
